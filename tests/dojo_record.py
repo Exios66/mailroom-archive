@@ -124,9 +124,13 @@ class FakeRunStore:
                     continue
             self.events.setdefault((r.run_id, r.doc_id), {})[r.seq] = r
 
-    async def put_doc(self, row: DocRow) -> None:
+    async def put_doc(self, row: DocRow) -> bool:
+        current = self.docs_.get(row.run_id, {}).get(row.doc_id)
+        if current is not None and (current.head_seq is None or current.head_seq >= row.head_seq):
+            return False  # as the store's LWT: a head only moves forward
         self.writes += 1
         self.docs_.setdefault(row.run_id, {})[row.doc_id] = row
+        return True
 
     async def docs(self, run_id: str) -> list[DocRow]:
         return list(self.docs_.get(run_id, {}).values())

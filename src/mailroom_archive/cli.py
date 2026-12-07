@@ -240,16 +240,13 @@ def dojo_verify(run_id: str, as_json: bool = typer.Option(False, "--json")) -> N
     try:
         store = DojoRunStore(session, s.keyspace)
 
-        async def check():
-            row = await store.get_run(run_id)
-            return row, await check_imported(store, run_id)
-
-        row, report = asyncio.run(check())
+        found = asyncio.run(check_imported(store, run_id))
     finally:
         session.cluster.shutdown()
-    if row is None or report is None:
+    if found is None:
         typer.echo(f"{run_id}: not imported", err=True)
         raise typer.Exit(2)
+    row, report = found  # the row the check read: status and seal describe what was checked
     if as_json:
         import json
 

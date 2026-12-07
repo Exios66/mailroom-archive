@@ -292,7 +292,8 @@ async def imported(tmp_path):
 
 async def test_an_untouched_import_re_verifies_from_the_archive_alone(tmp_path):
     store = await imported(tmp_path)
-    report = await check_imported(store, "r1")
+    row, report = await check_imported(store, "r1")
+    assert row == store.runs["r1"]  # the row that was checked, for what the CLI prints
     assert report.ok and (report.documents, report.events) == (2, 5)
     assert await check_imported(store, "r2") is None
 
@@ -309,7 +310,7 @@ async def test_a_consistent_rewrite_of_rows_and_heads_is_caught_by_the_stored_se
         rows[last], node="extract", event_hash=bytes.fromhex(raw["hash"]), stored=canonical_json(raw)
     )
     store.docs_["r1"][DOC_B] = DocRow("r1", DOC_B, last, bytes.fromhex(raw["hash"]), last + 1)
-    report = await check_imported(store, "r1")
+    _, report = await check_imported(store, "r1")
     assert not report.ok and {"head_mismatch", "doc_head"} <= set(report.counts())
 
 
@@ -317,7 +318,18 @@ async def test_a_stored_seal_that_no_longer_matches_the_run_row_is_caught(tmp_pa
     store = await imported(tmp_path)
     seal = json.loads(store.runs["r1"].seal) | {"event_count": 99}
     store.runs["r1"] = replace(store.runs["r1"], seal=canonical_json(seal))
-    report = await check_imported(store, "r1")
+    _, report = await check_imported(store, "r1")
     assert not report.ok and "seal" in report.counts()
     store.runs["r1"] = replace(store.runs["r1"], seal=b"{")
-    assert (await check_imported(store, "r1")).counts() == {"seal": 1}
+    assert (await check_imported(store, "r1"))[1].counts() == {"seal": 1}
+
+
+async def test_null_hash_columns_are_reported_not_raised(tmp_path):
+    """Regression (review of PR 2): a NULL event, prev or head hash raised AttributeError."""
+    store = await imported(tmp_path)
+    rows = store.events[("r1", DOC_A)]
+    rows[1] = replace(rows[1], event_hash=None)
+    rows[2] = replace(rows[2], prev_hash=None)
+    store.docs_["r1"][DOC_B] = replace(store.docs_["r1"][DOC_B], head_hash=None)
+    _, report = await check_imported(store, "r1")
+    assert {"column_mismatch", "doc_head"} <= set(report.counts())

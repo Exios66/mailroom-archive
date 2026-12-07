@@ -149,9 +149,15 @@ class DojoRunStore:
         sets = ", ".join(f"{c} = ?" for c in RUN_COLUMNS if c != "run_id")
         self._update_run = p(f"UPDATE {keyspace}.dojo_runs SET {sets} WHERE run_id = ? IF seal_hash = ?")
         self._update_claimed = p(f"UPDATE {keyspace}.dojo_runs SET {sets} WHERE run_id = ? IF claim = ?")
-        self._put_doc = p(
+        # A document's head only moves forward: an import bounded by an older seal, finishing
+        # after one bounded by a newer seal, must not pull the head back.
+        self._insert_doc = p(
             f"INSERT INTO {keyspace}.dojo_run_docs (run_id, doc_id, head_seq, head_hash, events) "
-            f"VALUES (?, ?, ?, ?, ?)"
+            f"VALUES (?, ?, ?, ?, ?) IF NOT EXISTS"
+        )
+        self._advance_doc = p(
+            f"UPDATE {keyspace}.dojo_run_docs SET head_seq = ?, head_hash = ?, events = ? "
+            f"WHERE run_id = ? AND doc_id = ? IF head_seq < ?"
         )
         self._docs = p(
             f"SELECT doc_id, head_seq, head_hash, events FROM {keyspace}.dojo_run_docs WHERE run_id = ?"
@@ -194,8 +200,16 @@ class DojoRunStore:
                 batch.add(self._put_event, tuple(getattr(r, c) for c in EVENT_COLUMNS))
             await run(self.s, batch)
 
-    async def put_doc(self, row: DocRow) -> None:
-        await run(self.s, self._put_doc, (row.run_id, row.doc_id, row.head_seq, row.head_hash, row.events))
+    async def put_doc(self, row: DocRow) -> bool:
+        """Record a document's head unless the stored head is at the same or a later seq.
+        Returns whether it was written."""
+        values = (row.run_id, row.doc_id, row.head_seq, row.head_hash, row.events)
+        rows = await run(self.s, self._insert_doc, values)
+        if rows and rows[0].get("[applied]"):
+            return True
+        advance = (row.head_seq, row.head_hash, row.events, row.run_id, row.doc_id, row.head_seq)
+        rows = await run(self.s, self._advance_doc, advance)
+        return bool(rows and rows[0].get("[applied]"))
 
     async def docs(self, run_id: str) -> list[DocRow]:
         rows = await run(self.s, self._docs, (run_id,))

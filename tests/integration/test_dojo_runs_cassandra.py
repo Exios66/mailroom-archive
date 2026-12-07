@@ -10,7 +10,7 @@ from mailroom_record.seal import list_seals
 
 from mailroom_archive.dojo.chain import check_imported, check_run
 from mailroom_archive.dojo.follower import DojoRunFollower
-from mailroom_archive.dojo.store import ABSENT, BATCH_ROWS, DojoRunStore, RunRow
+from mailroom_archive.dojo.store import ABSENT, BATCH_ROWS, DocRow, DojoRunStore, RunRow
 
 pytestmark = pytest.mark.integration
 
@@ -35,7 +35,7 @@ async def test_an_imported_run_reads_back_byte_for_byte(tmp_path, dojo_store):
     row = await dojo_store.get_run("it-parity")
     assert (row.status, row.seal_n, row.seal_hash.hex()) == ("imported", seal.n, seal.hash)
     assert (await check_run(dojo_store, "it-parity", seal.doc_heads, seal.event_count)).ok
-    assert (await check_imported(dojo_store, "it-parity")).ok
+    assert (await check_imported(dojo_store, "it-parity"))[1].ok
 
 
 async def test_a_row_changed_in_cassandra_fails_the_readback(tmp_path, ks_session, ks, dojo_store):
@@ -68,3 +68,16 @@ async def test_run_rows_change_only_from_the_seal_hash_the_writer_read(dojo_stor
     assert not await dojo_store.cas_run(replace(claim_a, status="imported", claim=token), token)
     assert await dojo_store.cas_run(replace(claim_a, status="imported", claim=later), later)
     assert (await dojo_store.get_run("it-cas")).status == "imported"
+
+
+async def test_a_document_head_never_moves_back(dojo_store):
+    """Regression (review of PR 2): an import bounded by an older seal, finishing late,
+    wrote its older heads over a newer import's."""
+    newer = DocRow("it-heads", DOC_A, 7, b"\x07" * 32, 8)
+    older = DocRow("it-heads", DOC_A, 3, b"\x03" * 32, 4)
+    assert await dojo_store.put_doc(newer)
+    assert not await dojo_store.put_doc(older)
+    assert not await dojo_store.put_doc(newer)  # same head: nothing to write
+    [row] = await dojo_store.docs("it-heads")
+    assert (row.head_seq, row.head_hash) == (7, b"\x07" * 32)
+    assert await dojo_store.put_doc(DocRow("it-heads", DOC_A, 9, b"\x09" * 32, 10))
