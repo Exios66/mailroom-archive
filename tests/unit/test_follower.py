@@ -493,3 +493,25 @@ def test_overlap_rescan_includes_a_row_exactly_at_the_cutoff(sql):
     with SQLiteSource(sql).snapshot() as snap:
         page = next(snap.pages(DOCUMENTS, ("2026-11-20 12:00:00", "head"), limit=10, overlap_seconds=600))
     assert [row["doc_id"] for _, row in page] == ["edge", "head"]
+
+
+async def test_return_to_an_earlier_stage_is_a_new_observation_and_becomes_current(sql, target):
+    """PR 1 review: review -> archived -> review must reach the timeline and the head."""
+    f = follower(sql, target)
+    stamps = ["2026-11-20 12:00:00.000001", "2026-11-20 12:00:00.000002", "2026-11-20 12:00:00.000003"]
+    with sqlite3.connect(sql) as db:
+        db.execute(
+            "INSERT INTO documents (doc_id, stage, updated_at) VALUES ('d', 'review', ?)", (stamps[0],)
+        )
+    await f.poll_once()
+    for stage, stamp in (("archived", stamps[1]), ("review", stamps[2])):
+        with sqlite3.connect(sql) as db:
+            db.execute("UPDATE documents SET stage = ?, updated_at = ? WHERE doc_id = 'd'", (stage, stamp))
+        await f.poll_once()
+    await f.poll_once()  # the overlap re-scan repeats the last observation harmlessly
+    assert [p["to_stage"] for p in payloads(target[0], Kind.stage_changed)] == [
+        "review",
+        "archived",
+        "review",
+    ]
+    assert (await target[0].get_head("d")).stage == "review"
