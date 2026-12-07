@@ -26,3 +26,7 @@ curl -s localhost:8544/v1/verify/doc/doc-1 -H 'authorization: Bearer change-me-t
 
 Profiles, settings, the trust-zone requirements and the test suites are in
 [docs/running.md](docs/running.md).
+
+Analysis: an hourly Merkle sealer, an incremental exporter to Parquet and Apache Iceberg, and
+DuckDB views with standard queries. See
+[the analysis layer](docs/superpowers/specs/2026-12-07-archive-analysis-layer.md).

@@ -1,0 +1,247 @@
+# mailroom-archive: the analysis layer (exporter, sealer, warehouse, analyze)
+
+- **Date:** 2026-12-07
+- **Status:** built on branch, awaiting owner review
+- **Builds on:** [the archive design](2026-11-20-mailroom-archive-design.md), §6.4 (`events_by_time`,
+  `seals`, `cursors`), §7.5 (integrity checks), §8 (analysis). This is plan 3 of the
+  [foundation plan](../plans/2026-11-20-archive-foundation.md)'s list, minus the parts named
+  under "Not built yet".
+
+This note records what was built, the choices behind it, and what each choice costs. Section
+numbers (§) refer to the archive design.
+
+## 1. What it does
+
+```
+ shard writer ──► doc_timeline (history, current state)
+              └─► events_by_time (ingest feed, 14-day TTL)
+                        │
+          ┌─────────────┼──────────────────────────────┐
+          ▼             ▼                              ▼
+   sealer (hourly)   exporter (every 5 min)       verify seal <bucket>
+   seals table       ├─► Parquet: events/, seals/, _manifest.json
+                     └─► Iceberg: archive.events, archive.seals (SQLite catalog)
+                                   │
+                                   ▼
+                     analyze (DuckDB views, A1–A8, time travel)
+                     verify warehouse (no Cassandra needed)
+```
+
+| Command | Does |
+|---|---|
+| `mailroom-archive seal [--every 600] [--since ISO]` | Seals closed ingest hours; late events get late seals |
+| `mailroom-archive export [--every 300] [--format parquet\|iceberg\|both] [--since ISO]` | Incremental export to the warehouse |
+| `mailroom-archive analyze [-q A1..A8 \| --sql …] [--source parquet\|iceberg] [--snapshot ID \| --as-of ISO] [--snapshots]` | DuckDB over the warehouse; no query opens the `duckdb` shell |
+| `mailroom-archive verify seal <YYYYMMDDHH>` and `GET /v1/verify/seal/{bucket}` | Recomputes one hour's seals from the live feed |
+| `mailroom-archive verify warehouse [--source parquet\|iceberg\|all] [--snapshot ID]` | Verifies the warehouse alone: files, chains, event hashes, seals, and that both outputs agree |
+
+Settings: `MAILROOM_ARCHIVE_WAREHOUSE_DIR` (default `./warehouse`; each keyspace exports under
+its own folder, `warehouse/archive/`, `warehouse/archive_sim/`) and
+`MAILROOM_ARCHIVE_EXPORT_FORMAT` (`parquet`, `iceberg` or `both`; default `both`).
+
+No table or column was added: the layer uses the `events_by_time`, `seals` and `cursors`
+tables already in the schema, so no migration is needed.
+
+## 2. The exporter: incremental, idempotent, reconciled
+
+**Watermark.** The cursor `exporter.events` holds a microsecond watermark: every feed row with
+an ingest time at or before it has been read at least once. A pass reads from
+`watermark − 5 min` (re-scan: timeuuids minted slightly before a slow write become visible
+late) to `now − 2 min` (settle: writes still in flight are left for the next pass), one
+ingest hour at a time, and moves the watermark after each hour is written to every output.
+A crash between a write and the cursor update re-reads that hour, and dedupe makes the
+re-read a no-op.
+
+**Dedupe key.** `(doc_id, seq)`, the event's identity in the chain. Before writing, each
+output is asked which of the touched documents' keys it already holds; only missing rows are
+written. Outputs are checked separately, so turning Iceberg on later fills it from the
+timelines without rewriting the Parquet files (tested).
+
+**Source of truth.** The feed only says *which documents moved*; rows are built from
+`doc_timeline`, the chained record. For each touched document, every event up to the chunk's
+end that an output lacks is written. That backfills any hole in a document, wherever it is
+(§7.5). A backfilled row is flagged `feed_backfilled = true`: no feed row was visible for it
+when it was exported. For an event older than the window the feed is asked directly, so a row
+whose feed row exists is never mislabelled. If a feed row disagrees with the timeline
+(another `event_id` or `event_hash`), the timeline wins and `feed_mismatch` fails the pass.
+
+**Reconciliation.** Every pass compares, for each whole closed hour in the window and the six
+hours before it, the feed's event ids per hour with each output's. Feed rows an output lacks
+(a feed write that became visible after its window, for a document with no later traffic)
+are exported on the spot (`repaired`). Rows in the warehouse with no feed row are counted as
+`warehouse_only` when backfilled (a lost feed write, expected) and as `unexplained` otherwise,
+which fails the pass.
+
+**Expiry guard.** The feed keeps 14 days. A watermark more than 13 days old sets `ttl_risk`
+and fails the pass, a day before rows can expire unexported. The first run starts as far back
+as the feed still holds whole hours (14 days less an hour) unless `--since` says otherwise; so
+does the sealer's.
+
+**One writer.** Each output has a file lock (`flock`) on its folder; a second exporter fails
+fast. One exporter runs per keyspace, as one shard writer does.
+
+The pass report (JSON, one line per pass) carries every count above; the exit code is 1 when
+the pass is not ok, so a scheduler or alert can act on it.
+
+## 3. Storage: Parquet, Iceberg, or both
+
+### 3.1 One schema, versioned
+
+`export/schema.py` declares the Arrow schemas explicitly: names, types and nullability. The
+`events` grain is one row per `(doc_id, seq)`; hashes are lowercase hex; `occurred_us` keeps
+the exact hashed integer beside the `occurred_at` timestamp; `ingested_at` comes from the
+`event_id`; `feed_shard` is the seal's shard, so seals verify from the warehouse. Every
+Parquet file carries `mailroom_archive.dataset` and `mailroom_archive.schema_version` in its
+metadata, the manifest records the version per dataset, and each Iceberg table has a
+`mailroom.schema_version` property. The exporter refuses to write into a dataset or table of
+another version (`SchemaDrift`): mixing versions silently is how a column changes meaning under
+an analyst. Evolution rules are in the module docstring: an added nullable column is a version
+bump that `union_by_name` readers tolerate; anything else is a bump plus a rewrite.
+
+### 3.2 Plain Parquet (`parquet`)
+
+```
+warehouse/archive/
+  events/date=YYYY-MM-DD/hour=HH/part-<uuid>.parquet   ingest hour, UTC
+  seals/date=YYYY-MM-DD/part-<uuid>.parquet
+  _manifest.json                                        every file: dataset, version, rows, bytes, sha256
+  views.sql                                             DuckDB views (globbed, portable)
+```
+
+- zstd level 3, row groups of at most 500,000 rows, statistics on, rows sorted by
+  `(doc_id, seq)` so per-document reads skip row groups.
+- Atomic file writes: temp name, fsync, rename, then the manifest (itself replaced
+  atomically). A replacement lists the new file before deleting the old ones. `recover()`
+  at the start of each pass forgets listed files that are gone, adopts complete files that
+  were renamed but not listed (only if their schema matches), deletes temp files, and leaves
+  any foreign file for a person (reported, and failed by `verify`).
+- Compaction: a closed hour (past the re-scan and reconcile windows) written as several parts
+  becomes one sorted file. It reads the hour in memory, so hours over 512 MiB stay in parts
+  and are counted as `compaction_skipped`.
+
+Best for: portability. Any tool that reads Parquet reads it, a copy of the folder is a
+complete warehouse, and the manifest's SHA-256 per file makes the copy verifiable.
+
+### 3.3 Apache Iceberg (`iceberg`)
+
+- Catalog: pyiceberg's `SqlCatalog` on a SQLite file, `warehouse/archive/iceberg/catalog.db`;
+  table files under the same folder. No catalog server.
+- `archive.events`: format v2, partitioned by `hour(ingested_at)` (the same hour that seals
+  the events), sort order `(doc_id, seq)`, zstd Parquet data files, 128 MiB target size.
+  `archive.seals`: unpartitioned, appended (seals are never rewritten).
+- Every export chunk is one `append`, so one snapshot: readers see all of a chunk or none.
+  Each snapshot records the watermark it brought the table to
+  (`mailroom.export.watermark_us`), so `analyze --snapshots` shows what each snapshot
+  contained, and `--snapshot` or `--as-of` reads the table exactly as it was.
+- Compaction is one copy-on-write `overwrite` of a closed hour. Nothing writes delete files,
+  so every snapshot's data is plain Parquet; the reader and the verifier check this and refuse
+  a snapshot that has them.
+- `analyze` and `verify` plan a snapshot's files with pyiceberg and read them with DuckDB's
+  `read_parquet`. That needs no DuckDB extension (the `iceberg` extension is downloaded at
+  run time, which an offline or locked-down machine cannot do); where it can be installed,
+  DuckDB's own `iceberg_scan` reads the same tables.
+
+Best for: safe concurrent reading, time travel, and schema evolution through table metadata,
+and it is what most query engines (Spark, Trino, Snowflake, DuckDB) now read natively.
+
+### 3.4 Both (`both`, the default)
+
+Both outputs get the same rows; `verify warehouse --source all` checks each and then checks
+that they hold the same `(doc_id, seq, event_hash)` set. **Cost:** the exported data is stored
+twice (the warehouse holds no other copy of the payloads, so roughly double the export disk).
+`iceberg` alone avoids that, since Iceberg's data files are Parquet already: use `parquet`
+or `both` when a plain, catalog-free folder is wanted for hand-off.
+
+## 4. Seals
+
+**Tree.** RFC 6962 structure: leaves are `SHA-256(0x00 ‖ event_hash)`, nodes
+`SHA-256(0x01 ‖ left ‖ right)`, split at the largest power of two below n. Domain separation
+stops a node passing as a leaf, and the split gives one tree per leaf count without
+duplicating the odd leaf (the weakness where `[a, b, c]` and `[a, b, c, c]` share a root).
+Audit paths (`inclusion_proof`, `verify_inclusion`) prove one event is in a sealed hour with
+log₂(n) hashes. Leaves are ordered by timeuuid timestamp, then the uuid's bytes, defined in
+`core/buckets.py`, so every verifier orders them the same way whatever the store returns.
+
+**Hour seals.** For each of the 16 feed shards, an hour is sealed 10 minutes after it closes:
+count, first and last event, Merkle root, the previous seal's hash for that shard, and
+`seal_hash` over all of them (canonical JSON, `seal_version: s1`). Empty shard-hours are sealed
+too, so "nothing was written" is as provable as "these events were written". The seal and the
+shard's chain head (a cursor) are written in one logged batch.
+
+**Late seals.** The hour seal does not list its events (an hour can hold too many ids for one
+row), so the sealer finds late events by subset: rows written (Cassandra `WRITETIME`) after,
+or up to a minute before, the hour seal's read, whose removal makes the rest recompute to the
+hour seal's root and count. Those get a late seal (`seal_no` 1, 2, …) that lists their ids.
+Hours sealed in the last six hours are re-checked each pass. When no subset fits, the hour no
+longer matches its seal: the sealer reports it and never re-seals.
+
+**Verification** runs the same pure functions three ways: `verify seal` against the live feed,
+and `verify warehouse` against the Parquet files or an Iceberg snapshot. It checks each seal's
+hash, every root, coverage (an event no seal covers fails), seal numbering, and that each
+shard's seals form one chain with no fork.
+
+## 5. The analysis model
+
+The views form a small star around one fact table. Each has a stated grain:
+
+| View | Kind | Grain |
+|---|---|---|
+| `events` | fact | `(doc_id, seq)` |
+| `stage_changes`, `node_visits`, `corrections` | typed facts (payload fields as columns) | `(doc_id, seq)` |
+| `documents` | dimension: latest values per document, arrival time, head, event count | `doc_id` |
+| `seals` | fact | `(bucket, shard, seal_no)` |
+| `seal_coverage` | check: sealed counts against exported feed events | `(bucket, shard)` |
+
+Sessions run in UTC, matching the partitions. Typed views keep `date` and `hour` so filters on
+them prune files. A1 to A8 are the design's standard queries (§8.3), adapted to these views;
+tests run each over both sources and check the answers against the generated traffic.
+
+## 6. Trade-offs and known limits
+
+- **Denormalized columns.** `doc_type`, `stage` and `channel` are the values at write time,
+  from the feed row. `matter_id` is the document's current value at export, because the feed
+  row does not carry it; adding it is a schema change for the migrations framework. For a
+  backfilled row (no feed row), all four come from the document's current state.
+- **`documents` is derived from `events`**, not from the daily `documents_current` snapshot of
+  §8.1, which needs a full scan of `doc_timeline` and is not built yet.
+- **A lost feed write for a document that never changes again** is caught by reconciliation
+  within six hours. Older gaps need a full reconcile of `doc_timeline.head_seq` against the
+  warehouse (a token-range scan), not built yet.
+- **Late seals beyond six hours** are not written automatically; `verify` reports those events
+  as unsealed.
+- **Seals prove the feed, not the timeline.** An event whose feed row was lost is exported
+  (backfilled) but sealed by no seal. `verify warehouse` counts these
+  (`events_without_feed_row`) and does not fail on them.
+- **The chain head is not anchored outside the archive.** Someone able to rewrite every seal
+  from some point on could forge a consistent chain. Publishing the latest seal hash
+  elsewhere (a log, a signed note) closes that, and is a follow-up.
+- **Iceberg maintenance** is not automatic: snapshots accumulate (that is what time travel
+  reads), and files orphaned by a crash mid-write are not removed. pyiceberg's
+  `expire_snapshots` and an orphan sweep are follow-ups. The SQLite catalog serves one writer
+  on one machine, which is the deployment here.
+- **Compaction is in memory**, bounded at 512 MiB per hour.
+- **Single exporter and single sealer per keyspace**, enforced by file locks for the exporter
+  and by convention for the sealer, as for the shard writer.
+- **Privacy.** Exported payloads hold document content: the warehouse sits in the trust zone
+  (§3) and belongs on an encrypted volume, like the blob store and the spool.
+
+## 7. How it is tested
+
+- Unit (no Cassandra): Merkle golden values and properties; seals, late seals, chains and
+  tamper cases; the sealer across closed and open hours, crash resume, late events and
+  altered rows; the exporter's re-runs, overlap, settle, backfill, late feed rows, altered feed
+  rows, spilled payloads, compaction, seals export, TTL guard, lock, schema drift, foreign
+  files, crash recovery and tampered files and rows; Iceberg parity, snapshots and watermarks,
+  time travel, compaction without delete files, drift, a sink added later; every view and
+  query over both sources; the command line and the seal API route.
+- Integration (Cassandra 5.0, `-m integration`): timeuuid window bounds against Cassandra's
+  own ordering, the seal and chain-head round trip, and writer → sealer → exporter → both
+  outputs verifying on their own.
+- Each guarded behaviour was mutated once and a test went red (10 of 10).
+
+## 8. Not built yet
+
+`documents_current`, `trace_io` and `arrivals` exports; `import-mailroom-warehouse` (§8.4);
+exporter and sealer metrics (they run as separate processes from the API's `/metrics`);
+Iceberg snapshot expiry and orphan cleanup; the full `doc_timeline` reconcile; anchoring the
+seal chain head.

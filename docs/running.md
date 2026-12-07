@@ -36,6 +36,8 @@ All settings come from environment variables:
 | `MAILROOM_ARCHIVE_DATA_DIR` | `./data` | spool (`spool.db`) and blobs (`blobs/`) |
 | `MAILROOM_ARCHIVE_SHARDS` | `64` | writer shards |
 | `MAILROOM_ARCHIVE_QUEUE_SIZE` | `2000` | events per shard queue before 429 |
+| `MAILROOM_ARCHIVE_WAREHOUSE_DIR` | `./warehouse` | analysis warehouse; one folder per keyspace |
+| `MAILROOM_ARCHIVE_EXPORT_FORMAT` | `both` | `parquet`, `iceberg` or `both` |
 
 Every route except `/healthz` needs `Authorization: Bearer <token>`. With an empty token, no
 request can authenticate, so set both before serving.
@@ -58,6 +60,24 @@ and extracted fields. Run it only on machines you control, and:
 - turn on client-to-node and node-to-node TLS for anything beyond the `single` profile;
 - turn on Cassandra authentication (`PasswordAuthenticator`) and give the archive its own role;
 - keep both API tokens secret, since reads expose document contents too.
+
+## Seals, export and analysis
+
+Run the sealer and the exporter on a schedule (cron, a systemd timer or `--every`), one of
+each per keyspace, next to the API:
+
+```bash
+uv run mailroom-archive seal --every 600              # seal closed hours, 10 minutes after they close
+uv run mailroom-archive export --every 300            # Parquet and Iceberg under warehouse/<keyspace>/
+uv run mailroom-archive analyze -q A2                 # a standard query; --list shows them all
+uv run mailroom-archive analyze --snapshots           # Iceberg snapshots, each with its export watermark
+uv run mailroom-archive verify warehouse              # files, chains, hashes and seals, no Cassandra needed
+uv run mailroom-archive verify seal 2026120714        # one hour's seals against the live feed
+```
+
+Each pass prints a JSON report and exits 1 when something needs attention. The warehouse holds
+document content, so keep it on an encrypted volume like the blob store. Design, choices and
+limits: [the analysis layer](superpowers/specs/2026-12-07-archive-analysis-layer.md).
 
 ## Tests
 
