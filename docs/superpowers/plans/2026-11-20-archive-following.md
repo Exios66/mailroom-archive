@@ -44,7 +44,10 @@ provider, graph size or scoring taxonomy. Scoring definitions remain owned by Do
   validation. Advance Cassandra checkpoints only after every derived event is acknowledged.
 - [x] Handle legacy-to-unified migration between pages: retry using a separate migrated
   legacy cursor and stable legacy event identities, even when copied rowids change.
-- [x] Add `mailroom-archive follow --sqlite ... --name ... [--once]`.
+- [x] Add `mailroom-archive follow --sqlite ... --name ... [--once] [--page-size N]
+  [--overlap-seconds S]`, with the design's defaults (500 rows, 600 seconds).
+- [x] Keep an observation older than the current stage as history only (design §6.5b), and
+  keep the overlap cutoff in the source timestamp's own format.
 - [x] Cover replay, partial delivery, checkpoint failure, late additions, tied timestamps,
   migration, spilled findings, archive overrides, API failures, request limits and source
   lock release with offline tests through the real API and shard pool.
@@ -62,6 +65,11 @@ transition analytics must not count every observation as a transition.
   verifies the archive chain and payloads, not the authenticity of the source audit chain.
 - [ ] Derive exact stage transitions, review field-diff corrections and document relations
   from upstream evidence. Raw source records are retained now; interpretation is separate.
+  Design §7.6 asks for a `stage_changed` per transition shown in a unified row's
+  `detail.trace[]`. The visit record's fields are defined by the upstream pipeline spec
+  (§4.4), which this repository does not hold, so no field names are guessed here: the
+  derivation needs that schema and a recorded upstream fixture first. Each event's
+  `source_ref` would be `<row ref>:trace:<i>:stage`, unique per transition and stable on replay.
 - [ ] Add read-only Postgres support with bounded repeatable-read transactions.
 - [ ] Add inbox probe and arrival matching/linking, including skipped duplicates and late arrivals.
 - [ ] Add ArchiveSink and hot/warehouse-backed trace and pending retrieval, respecting
