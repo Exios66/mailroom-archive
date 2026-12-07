@@ -1,15 +1,21 @@
-"""Walk a document's chain from seq 1 and recompute every hash (spec §7.5)."""
+"""Walk a document's chain from seq 1 and recompute every hash (spec §7.5).
+
+``upstream_hash`` also recomputes the pipeline's own ``entry_hash`` (hash version 2) of each
+unified ``audit_row``. Rows the pipeline did not hash with version 2 are not checked: legacy
+rows, rows naming another ``hash_version``, and rows without an ``entry_hash``.
+"""
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from pydantic import BaseModel
 
-from ..core.hashing import event_hash, sha256
+from ..core.hashing import UPSTREAM_HASH_VERSION, event_hash, sha256, upstream_entry_hash
 from ..core.models import StoredEvent
 
-CHECKS = ("seq_contiguous", "prev_link", "payload_hash", "event_hash", "payload_available")
+CHECKS = ("seq_contiguous", "prev_link", "payload_hash", "event_hash", "payload_available", "upstream_hash")
 
 
 class Check(BaseModel):
@@ -33,6 +39,17 @@ def _payload(ev: StoredEvent, blobs: Any | None) -> bytes | None:
     if blobs is None or not blobs.exists(digest):
         return None
     return blobs.get(digest)
+
+
+def _upstream_mismatch(ev: StoredEvent, body: bytes) -> bool:
+    if str(ev.kind) != "audit_row":
+        return False
+    row = json.loads(body)
+    if not isinstance(row, dict) or row.get("legacy") or not isinstance(row.get("entry_hash"), str):
+        return False
+    if row.get("hash_version", UPSTREAM_HASH_VERSION) != UPSTREAM_HASH_VERSION:
+        return False
+    return bool(upstream_entry_hash(row) != row["entry_hash"])
 
 
 def verify_events(doc_id: str, events: list[StoredEvent], blobs: Any | None) -> VerifyReport:
@@ -71,6 +88,15 @@ def verify_events(doc_id: str, events: list[StoredEvent], blobs: Any | None) -> 
             )
         elif sha256(body) != ev.payload_sha256:
             failed.append(Check(name="payload_hash", ok=False, seq=ev.seq))
+        elif _upstream_mismatch(ev, body):
+            failed.append(
+                Check(
+                    name="upstream_hash",
+                    ok=False,
+                    seq=ev.seq,
+                    detail="entry_hash does not match the pipeline row (hash version 2)",
+                )
+            )
         recomputed = event_hash(
             doc_id=doc_id,
             seq=ev.seq,

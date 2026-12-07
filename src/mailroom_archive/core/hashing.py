@@ -1,7 +1,8 @@
 """Event hashing (spec §6.1). The payload is hashed separately so it can spill to blobs."""
 
 import hashlib
-from typing import Final
+import json
+from typing import Any, Final
 
 from .canonical import canonical_bytes
 
@@ -40,3 +41,28 @@ def event_hash(
             }
         )
     )
+
+
+UPSTREAM_HASH_VERSION: Final = 2
+UPSTREAM_FIELDS: Final = (
+    "prev_hash",
+    "doc_id",
+    "entry_id",
+    "matter_id",
+    "actor",
+    "timestamp",
+    "event",
+    "detail",
+)
+
+
+def upstream_entry_hash(row: dict[str, Any]) -> str:
+    """The pipeline's audit-entry hash, version 2 (design §2, §6.1), as lowercase hex.
+
+    SHA-256 of ``json.dumps(..., sort_keys=True)`` with the standard library's default
+    separators and ASCII escaping, over ``hash_version`` and the row's own fields. This is
+    the pipeline's format, not the archive's canonical JSON. ``detail`` must be the decoded
+    object, as the follower stores it.
+    """
+    signed = {"hash_version": UPSTREAM_HASH_VERSION, **{k: row.get(k) for k in UPSTREAM_FIELDS}}
+    return hashlib.sha256(json.dumps(signed, sort_keys=True).encode()).hexdigest()
