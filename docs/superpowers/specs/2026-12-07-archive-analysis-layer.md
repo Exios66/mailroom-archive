@@ -31,7 +31,7 @@ numbers (§) refer to the archive design.
 |---|---|
 | `mailroom-archive seal [--every 600] [--since ISO]` | Seals closed ingest hours; late events get late seals |
 | `mailroom-archive export [--every 300] [--format parquet\|iceberg\|both] [--since ISO]` | Incremental export to the warehouse |
-| `mailroom-archive analyze [-q A1..A8 \| --sql …] [--source parquet\|iceberg] [--snapshot ID \| --as-of ISO] [--snapshots]` | DuckDB over the warehouse; no query opens the `duckdb` shell |
+| `mailroom-archive analyze [-q A1..A8, A1b \| --sql …] [--source parquet\|iceberg] [--snapshot ID \| --as-of ISO] [--snapshots]` | DuckDB over the warehouse; no query opens the `duckdb` shell |
 | `mailroom-archive verify seal <YYYYMMDDHH>` and `GET /v1/verify/seal/{bucket}` | Recomputes one hour's seals from the live feed |
 | `mailroom-archive verify warehouse [--source parquet\|iceberg\|all] [--snapshot ID]` | Verifies the warehouse alone: files, chains, event hashes, seals, and that both outputs agree |
 
@@ -199,7 +199,9 @@ The views form a small star around one fact table. Each has a stated grain:
 
 Sessions run in UTC, matching the partitions. Typed views keep `date` and `hour` so filters on
 them prune files. A1 to A8 are the design's standard queries (§8.3), adapted to these views;
-tests run each over both sources and check the answers against the generated traffic. A3
+tests run each over both sources and check the answers against the generated traffic. A1
+counts arrivals by when they happened, as the design says; A1b, added here, counts them by
+archive ingest time, so a backlog replayed late shows as current load. A3
 picks each document's current stage as the archive does (design §6.5b): the newest
 observation in whole milliseconds, then the later `seq`, so a replayed older stage change does
 not count as the current stage.

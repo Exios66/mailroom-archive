@@ -1,4 +1,4 @@
-"""The analysis model: DuckDB views over the warehouse, and the standard queries A1 to A8.
+"""The analysis model: DuckDB views over the warehouse, and the standard queries A1 to A8 (plus A1b).
 
 The views form a small star around one fact table:
 
@@ -151,6 +151,19 @@ FROM events
 WHERE kind = 'arrived'
   AND date >= current_date - 1
   AND occurred_at >= now() - INTERVAL 24 HOUR
+GROUP BY ALL
+ORDER BY minute, channel""",
+    ),
+    "A1b": (
+        "ingest rate per minute by channel, last 24 hours, by archive ingest time",
+        """
+-- A1 counts arrivals when they happened (design 8.3); this counts them when the archive got
+-- them, so a backlog replayed late shows up as load now rather than in the past
+SELECT date_trunc('minute', ingested_at) AS minute, channel, count(*) AS arrivals
+FROM events
+WHERE kind = 'arrived'
+  AND date >= current_date - 1
+  AND ingested_at >= now() - INTERVAL 24 HOUR
 GROUP BY ALL
 ORDER BY minute, channel""",
     ),

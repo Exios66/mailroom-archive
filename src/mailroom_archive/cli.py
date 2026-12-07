@@ -403,7 +403,7 @@ def export_cmd(
 
 @app.command()
 def analyze(
-    query: str | None = typer.Option(None, "--query", "-q", help="a standard query: A1 to A8"),
+    query: str | None = typer.Option(None, "--query", "-q", help="a standard query: A1 to A8, or A1b"),
     sql: str | None = typer.Option(None, help="any SQL over the views"),
     fmt: str = typer.Option("table", "--format", help="table | csv | json"),
     list_queries: bool = typer.Option(False, "--list", help="list the standard queries"),

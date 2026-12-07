@@ -72,6 +72,8 @@ def test_answers_match_the_traffic(root, source):
     con = connect(root, source)
     # A4: three distinct contents over six arrivals, each seen twice
     assert sorted(r[1] for r in con.execute(QUERIES["A4"][1]).fetchall()) == [2, 2, 2]
+    assert con.execute(QUERIES["A1"][1]).fetchall() == []  # the traffic happened in 2025
+    assert sum(r[2] for r in con.execute(QUERIES["A1b"][1]).fetchall()) == 6  # ...and arrived now
     assert con.execute(QUERIES["A7"][1]).fetchall() == []  # no broken links
     assert [r[:3] for r in con.execute(QUERIES["A8"][1]).fetchall()] == [("run-1", 6, 36)]
     assert q(con, "SELECT bool_and(matches), sum(sealed_events) FROM seal_coverage") == [(True, 36)]
