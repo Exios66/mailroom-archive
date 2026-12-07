@@ -378,27 +378,46 @@ async def test_foreign_or_drifted_file_is_not_adopted_and_fails_verify(world):
 # ---- crash recovery and tamper evidence ---------------------------------------------------
 
 
-async def test_recovery_adopts_unlisted_parts_drops_missing_and_clears_temp(world):
+async def test_recovery_adopts_unlisted_parts_keeps_missing_as_lost_and_clears_temp(world):
+    """A listed file that is gone cannot be a crash (regression, PR 5 review: recovery forgot it,
+    so verify could no longer report it): it is kept as lost and fails files_present."""
     store, feed, blobs, root, t = world
     await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
     m = json.loads((root / MANIFEST).read_text())
     rel = next(r for r in m["files"] if r.startswith("events/"))
     del m["files"][rel]  # crash after the rename, before the manifest write
-    m["files"]["events/date=2000-01-01/hour=00/part-gone.parquet"] = dict(
-        m["files"].get(rel, {}), dataset="events"
-    )
+    gone = "events/date=2000-01-01/hour=00/part-gone.parquet"
+    m["files"][gone] = dict(m["files"].get(rel, {}), dataset="events")
     (root / MANIFEST).write_text(json.dumps(m))
     (root / rel).parent.joinpath(".part-x.parquet.tmp").write_bytes(b"partial")
     rep = await exporter(store, feed, root, t + 11 * MIN, blobs).run_pass()
     assert rep.recovered["parquet"] == {
-        "dropped": 1,
+        "lost": 1,
         "adopted": 1,
         "temp_removed": 1,
         "foreign": 0,
         "replaced": 0,
         "abandoned": 0,
     }
-    assert rep.events_written == 0 and verify_warehouse(root).ok
+    assert rep.events_written == 0
+    v = verify_warehouse(root)
+    assert failed(v) == {"files_present"}
+    assert next(c for c in v.checks if not c.ok).examples == [gone]
+    # and a later pass, which finds nothing new to recover, still reports it
+    await exporter(store, feed, root, t + 12 * MIN, blobs).run_pass()
+    assert failed(verify_warehouse(root)) == {"files_present"}
+
+
+async def test_recovery_leaves_the_iceberg_output_alone(world):
+    """Regression (PR 5 review): recover() walked the whole root, read every Iceberg data file's
+    footer as a foreign Parquet file on each pass, and could delete its temporary files."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs, fmt="both").run_pass(since_us=t - HOUR_US)
+    assert any((root / "iceberg").rglob("*.parquet"))
+    keep = root / "iceberg" / ".theirs.tmp"
+    keep.write_bytes(b"not ours")
+    out = Warehouse(root).recover()
+    assert out == dict.fromkeys(out, 0) and keep.exists()
 
 
 async def test_verify_catches_an_edited_file_and_an_edited_row(world):
@@ -523,9 +542,39 @@ async def test_a_file_with_a_damaged_schema_version_is_foreign_not_a_crash(world
     await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
     rel = next(r for r in json.loads((root / MANIFEST).read_text())["files"] if r.startswith("events/"))
     stray = (root / rel).with_name("part-stray.parquet")
-    damaged = pq.ParquetFile(root / rel).read().replace_schema_metadata(
-        {META_DATASET: b"events", META_VERSION: b"1.0"}
+    damaged = (
+        pq.ParquetFile(root / rel)
+        .read()
+        .replace_schema_metadata({META_DATASET: b"events", META_VERSION: b"1.0"})
     )
     pq.write_table(damaged, stray)
     assert Warehouse(root).recover()["foreign"] == 1
     assert failed(verify_warehouse(root)) == {"files_listed"}
+
+
+async def test_replaced_parts_are_durably_gone_before_the_intent_is_cleared(world, monkeypatch):
+    """Regression (PR 5 review): only the root was synced, so after a power cut an old part
+    could come back once the manifest no longer named the replacement, and be adopted twice."""
+    import pathlib
+
+    import mailroom_archive.export.warehouse as wmod
+
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 3 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    await write_docs(store, 3, prefix="later", blobs=blobs)
+    await exporter(store, feed, root, t + 4 * MIN, blobs).run_pass()
+    wh = Warehouse(root)
+    old = wh.files("events")
+    part_dir = (root / old[0]).parent
+    ops: list[tuple[str, str]] = []
+    real_fsync, real_unlink, real_save = wmod._fsync_dir, pathlib.Path.unlink, Warehouse._save
+    monkeypatch.setattr(wmod, "_fsync_dir", lambda p: (ops.append(("fsync", str(p))), real_fsync(p)))
+    monkeypatch.setattr(
+        pathlib.Path, "unlink", lambda self, **k: (ops.append(("unlink", str(self))), real_unlink(self, **k))
+    )
+    monkeypatch.setattr(Warehouse, "_save", lambda self: (ops.append(("save", "")), real_save(self)))
+    partition = dict(p.split("=", 1) for p in old[0].rsplit("/", 1)[0].split("/")[1:])
+    wh.replace("events", old, partition, wh.read(old))
+    last_unlink = max(i for i, (op, _) in enumerate(ops) if op == "unlink")
+    final_save = max(i for i, (op, _) in enumerate(ops) if op == "save")
+    assert ("fsync", str(part_dir)) in ops[last_unlink:final_save]

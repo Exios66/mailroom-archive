@@ -256,3 +256,36 @@ def test_cli_verify_warehouse_exit_codes(root):
     victim.write_bytes(victim.read_bytes()[:-10] + b"0123456789")
     out = runner.invoke(app, ["verify", "warehouse", "--root", str(root)])
     assert out.exit_code == 1 and "files_unaltered" in out.stdout
+
+
+async def test_parquet_views_count_a_part_being_replaced_once(tmp_path, monkeypatch):
+    """Regression (PR 5 review): the views globbed every part, so between a replacement landing
+    and the old parts' deletion (or after a crash there) each compacted row counted twice."""
+    from mailroom_archive.export.warehouse import Warehouse
+
+    store, blobs = FakeStore(), FakeBlobs()
+    await write_docs(store, 3, blobs=blobs)
+    t, minute = now_us(), 60_000_000
+    feed = FakeFeed(store)
+
+    async def export(at):
+        await Exporter(feed, store, make_sinks(tmp_path, "parquet"), blobs=blobs, clock=lambda: at).run_pass(
+            since_us=t - HOUR_US
+        )
+
+    await export(t + 3 * minute)
+    await write_docs(store, 3, blobs=blobs, prefix="later")
+    await export(t + 4 * minute)
+    wh = Warehouse(tmp_path)
+    old = wh.files("events")
+    assert len(old) == 2
+
+    def crash(*a, **k):
+        raise RuntimeError("crash before the old parts are deleted")
+
+    monkeypatch.setattr(Warehouse, "_finish_replace", crash)
+    partition = dict(p.split("=", 1) for p in old[0].rsplit("/", 1)[0].split("/")[1:])
+    with pytest.raises(RuntimeError):
+        wh.replace("events", old, partition, wh.read(old))
+    assert len(list((tmp_path / "events").rglob("*.parquet"))) == 3  # both generations on disk
+    assert q(connect(tmp_path, "parquet"), "SELECT count(*) FROM events") == [(36,)]

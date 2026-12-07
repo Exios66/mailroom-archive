@@ -110,18 +110,22 @@ warehouse/archive/
   events/date=YYYY-MM-DD/hour=HH/part-<uuid>.parquet   ingest hour, UTC
   seals/date=YYYY-MM-DD/part-<uuid>.parquet
   _manifest.json                                        every file: dataset, version, rows, bytes, sha256
-  views.sql                                             DuckDB views (globbed, portable)
+  views.sql                                             DuckDB views (manifest files, portable)
 ```
 
 - zstd level 3, row groups of at most 500,000 rows, statistics on, rows sorted by
   `(doc_id, seq)` so per-document reads skip row groups.
 - Atomic file writes: temp name, fsync, rename, then the manifest (itself replaced
   atomically). A replacement saves its intent (new path, old paths) in the manifest before
-  writing, so a crash leaves either the old parts or the new one, never both. `recover()`
-  at the start of each pass finishes or abandons such a replacement, forgets listed files
-  that are gone, adopts complete files that
-  were renamed but not listed (only if their schema matches), deletes temp files, and leaves
-  any foreign file for a person (reported, and failed by `verify`).
+  writing, so a crash leaves either the old parts or the new one, never both; the replaced
+  parts' folders are synced before the intent is cleared. `recover()` at the start of each
+  pass finishes or abandons such a replacement, adopts complete files that were renamed but
+  not listed (only if their schema matches), deletes temp files, and leaves any foreign file
+  for a person (reported, and failed by `verify`). It looks only in `events/` and `seals/`,
+  never in the Iceberg output's folder. No crash can leave a listed file missing, so one that
+  is missing was removed by something else: it moves to the manifest's `lost` list, logged
+  at error level, and `verify` fails `files_present` until a person restores the file (the
+  next pass adopts it) or removes its `lost` entry.
 - Compaction: a closed hour (past the re-scan and reconcile windows) written as several parts
   becomes one sorted file. It reads the hour in memory, so hours over 512 MiB stay in parts
   and are counted as `compaction_skipped`.

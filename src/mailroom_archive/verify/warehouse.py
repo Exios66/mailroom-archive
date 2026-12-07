@@ -104,6 +104,7 @@ def _files(root: Path, manifest: dict) -> tuple[list[WarehouseCheck], set[str]]:
         for p in sorted((root / ds).rglob("*.parquet"))
         if p.relative_to(root).as_posix() not in manifest["files"]
     ]
+    missing += sorted(manifest.get("lost", {}))  # gone before a pass recovered the manifest
     good = set(manifest["files"]) - set(missing) - set(altered) - set(schema)
     checks = [
         _check("files_present", missing),

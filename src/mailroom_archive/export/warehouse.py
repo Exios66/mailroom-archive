@@ -11,8 +11,11 @@ Every file is written to a dot-prefixed temporary name (which no `*.parquet` glo
 fsynced, renamed into place, and only then listed in the manifest, which is itself replaced
 atomically. A replacement (compaction, a seals day) first saves its intent (new path, old
 paths) in the manifest, so after a crash `recover()` either finishes it (the new file landed:
-the old ones are deleted) or abandons it (the old ones stand): rows are never lost and never
-left counted twice. `recover()` runs at the start of every pass.
+the old ones are deleted, and their directories synced before the intent is cleared) or
+abandons it (the old ones stand): rows are never lost and never left counted twice.
+`recover()` runs at the start of every pass. No crash can leave a listed file missing, so a
+missing one was deleted by something else: it moves to the manifest's `lost` list, which
+`verify warehouse` reports, rather than disappearing from the record.
 """
 
 from __future__ import annotations
@@ -124,9 +127,10 @@ class Warehouse:
 
     # ---- recovery ----------------------------------------------------------------------
     def recover(self) -> dict[str, int]:
-        """Settle what a crash left: forget listed files that are gone, adopt complete files
-        that were renamed into place but not yet listed, and remove temporary files."""
-        out = {"dropped": 0, "adopted": 0, "temp_removed": 0, "foreign": 0, "replaced": 0, "abandoned": 0}
+        """Settle what a crash left: finish or abandon an interrupted replacement, adopt
+        complete files that were renamed into place but not yet listed, and remove temporary
+        files. A listed file that is gone moves to the `lost` list."""
+        out = {"lost": 0, "adopted": 0, "temp_removed": 0, "foreign": 0, "replaced": 0, "abandoned": 0}
         for rel in list(self.manifest.get("replacing", {})):
             path = self.root / rel
             if path.exists():  # the new part landed: list it if need be, then retire the old ones
@@ -137,11 +141,18 @@ class Warehouse:
             else:  # it never landed: the old parts stand (a temp file, if any, goes below)
                 del self.manifest["replacing"][rel]
                 out["abandoned"] += 1
-        for rel in list(self.manifest["files"]):
-            if not (self.root / rel).exists():
-                del self.manifest["files"][rel]
-                out["dropped"] += 1
-        for path in self.root.rglob("*"):
+        lost = [rel for rel in self.manifest["files"] if not (self.root / rel).exists()]
+        for rel in lost:  # deleted outside this code: keep the record, for verify to report
+            self.manifest.setdefault("lost", {})[rel] = self.manifest["files"].pop(rel)
+            out["lost"] += 1
+        if lost:
+            log.error("archive_warehouse_files_lost", files=lost[:20], count=len(lost))
+        # only this output's own folders: the Iceberg output keeps its own files under the root
+        scanned = [
+            *self.root.glob(".*.tmp"),
+            *(p for ds in DATASETS if (self.root / ds).is_dir() for p in (self.root / ds).rglob("*")),
+        ]
+        for path in scanned:
             if not path.is_file():
                 continue
             rel = path.relative_to(self.root).as_posix()
@@ -162,10 +173,11 @@ class Warehouse:
                     and same_columns(schema, DATASETS[ds][0])
                 ):
                     self._list(rel, path, ds)
+                    self.manifest.get("lost", {}).pop(rel, None)  # it came back
                     out["adopted"] += 1
                 else:
                     out["foreign"] += 1
-        if out["dropped"] or out["adopted"] or out["replaced"] or out["abandoned"]:
+        if out["lost"] or out["adopted"] or out["replaced"] or out["abandoned"]:
             self._save()
         if any(out.values()):
             log.warning("archive_warehouse_recovered", **out)
@@ -229,8 +241,17 @@ class Warehouse:
         return rel
 
     def _finish_replace(self, rel: str) -> None:
-        for o in self.manifest["replacing"].pop(rel):
+        """Delete the replaced parts and sync their directories. The caller then saves the
+        manifest without the intent: were the unlinks not durable first, a power cut could bring
+        an old part back after the intent is gone, and recovery would adopt it beside the new."""
+        dirs = set()
+        for o in self.manifest["replacing"][rel]:
             (self.root / o).unlink(missing_ok=True)
+            dirs.add((self.root / o).parent)
+        for d in sorted(dirs):
+            if d.exists():
+                _fsync_dir(d)
+        for o in self.manifest["replacing"].pop(rel):
             self.manifest["files"].pop(o, None)
 
     def read(self, rels: list[str]) -> pa.Table | None:
