@@ -67,6 +67,11 @@ CASSANDRA_HOSTS=127.0.0.1 uv run pytest -m integration     # single profile runn
 ARCHIVE_PROFILE=small CASSANDRA_HOSTS=127.0.0.1 uv run pytest tests/fault -m fault
 ```
 
+There is no hosted CI. Before merging, run `uv run ruff check .`, the unit suite and the
+integration suite on the `single` profile, and quote each result in the pull request. A change
+to the write path, the spool or the Cassandra session also needs the fault suite on the `small`
+profile; a pull request that skips it says so.
+
 The fault tests stop and start the `mailroom-archive-cassandra-2-1` and `-3-1` containers.
 To run Docker-backed tests on another machine, set `ARCHIVE_VM_HOST` to its SSH alias and use
 `scripts/vm.sh sync | up <profile> | run <command> | down`. The script only touches this
