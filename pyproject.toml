@@ -20,11 +20,19 @@ dependencies = [
     "uuid6",
 ]
 
+[project.optional-dependencies]
+# The Dojo run follower (off unless MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED is true). The record
+# package is pinned to one mailroom-dojo commit in [tool.uv.sources] below.
+dojo = ["mailroom-record==0.1.0"]
+
 [project.scripts]
 mailroom-archive = "mailroom_archive.cli:app"
 
 [dependency-groups]
-dev = ["pytest", "pytest-asyncio", "ruff"]
+dev = ["pytest", "pytest-asyncio", "ruff", "mailroom-archive[dojo]"]
+
+[tool.uv.sources]
+mailroom-record = { git = "https://github.com/Exios66/mailroom-dojo", rev = "94be7f7ba40d7c897268c1ef0e17b7388fd49d84", subdirectory = "packages/record" }
 
 [build-system]
 requires = ["hatchling"]
