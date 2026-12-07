@@ -137,7 +137,9 @@ alert on that log line, or run single passes from cron or a timer to alert on ex
 
 `verify warehouse` expects the sealer to be running: a shard-hour with events and no seal
 fails (`seals_overdue`) once it closed more than two hours ago and a later hour is exported.
-Run `seal`, then `export`, to bring the seals in. `analyze` exits 1 with a message, not a
+Run `seal`, then `export`, to bring the seals in. Hours older than the first sealed hour (a
+first export's backfilled history, or traffic from before the sealer ran) are only counted
+(`hours_before_seal_coverage`). `analyze` exits 1 with a message, not a
 traceback, until the first export holds events.
 
 The feed keeps 14 days. An exporter more than 13 days behind fails with `ttl_risk`; one more

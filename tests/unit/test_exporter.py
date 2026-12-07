@@ -194,6 +194,7 @@ async def test_an_empty_timeline_under_a_head_fails_the_pass(world):
 def test_seal_cover_search_finds_the_one_backfilled_event_that_was_sealed():
     """Regression (PR 5 review): with more than ten backfilled events only "all sealed" and
     "none sealed" were tried, so one sealed event among eleven failed a consistent hour."""
+    import dataclasses
     import uuid
 
     from mailroom_archive.core.hashing import sha256
@@ -227,6 +228,10 @@ def test_seal_cover_search_finds_the_one_backfilled_event_that_was_sealed():
     )
     checks, undecided = _best_cover([half], fed, many, 0)
     assert undecided and all(c.ok for c in checks)
+    # regression (PR 5 second review): past the budget, a failure no choice changes still fails
+    altered = dataclasses.replace(half, seal_hash=bytes(32))
+    checks, undecided = _best_cover([altered], fed, many, 0)
+    assert undecided and [c.name for c in checks if not c.ok] == ["seal_hash"]
     # a count no choice can meet is still a failure
     checks, undecided = _best_cover([hour], fed[:1], [], 0)
     assert not all(c.ok for c in checks) and not undecided
@@ -745,6 +750,37 @@ async def test_verify_fails_a_sealed_hour_missing_one_shards_seal(tmp_path):
     v = verify_warehouse(root, now_us=at)
     assert failed(v) == {"seals_overdue"}
     assert next(c for c in v.checks if not c.ok).examples == [f"{hour}/{shard}"]
+
+
+async def test_an_unsealed_hour_before_a_sealed_empty_hour_is_overdue(tmp_path):
+    """Regression (PR 5 second review): only hours with events counted as exported, so an hour
+    followed by sealed empty hours was taken for the newest and its missing seal passed."""
+    store, blobs = FakeStore(), FakeBlobs()
+    await write_docs(store, 3, blobs=blobs)
+    hour = bucket_of_us(now_us())
+    feed, at = FakeFeed(store), bucket_end_us(hour) + 2 * HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=bucket_end_us(hour) - HOUR_US)
+    shard = next(s for (b, s, n) in sorted(feed.seals) if b == hour and feed.seals[(b, s, n)].event_count)
+    for key in [k for k in feed.seals if k[:2] == (hour, shard)]:
+        del feed.seals[key]
+    root = tmp_path / "wh"
+    await exporter(store, feed, root, at, blobs).run_pass(since_us=bucket_end_us(hour) - 2 * HOUR_US)
+    v = verify_warehouse(root, now_us=at)
+    assert failed(v) == {"seals_overdue"}
+    assert next(c for c in v.checks if not c.ok).examples == [f"{hour}/{shard}"]
+
+
+async def test_hours_before_the_first_sealed_hour_are_counted_not_failed(tmp_path):
+    """Regression (PR 5 second review): a first export writes a document's whole timeline, and
+    its hours older than the feed keeps can never be sealed, yet they failed as overdue forever;
+    a missing seal inside the coverage still fails."""
+    store, feed, blobs, root, at, first_end = await _two_hours(tmp_path, seal=False)
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=first_end)  # the sealer starts later
+    await exporter(store, feed, root, at, blobs).run_pass(since_us=first_end - 2 * HOUR_US)
+    v = verify_warehouse(root, now_us=at + 10 * HOUR_US)
+    assert v.ok, failed(v)
+    before = next(c for c in v.checks if c.name == "hours_before_seal_coverage")
+    assert before.count and all(e.startswith(bucket_of_us(first_end - 1)) for e in before.examples)
 
 
 async def test_a_file_with_a_damaged_schema_version_is_foreign_not_a_crash(world):

@@ -13,15 +13,19 @@ Runs over either output: the plain Parquet files or one Iceberg snapshot.
   recompute from the exported events; each shard's seals form one unforked chain.
 - **seals overdue:** the sealer seals every shard of every closed hour, empty ones included, and
   the exporter copies an hour's seals once the hour is exported. So a shard-hour that holds
-  events but has no seal fails once the warehouse also holds a later hour (so this one was
-  exported in full) and the hour closed more than `SEAL_GRACE_US` ago. The newest exported hour
-  is never required: the warehouse cannot tell whether it was exported in full. A warehouse
-  with events and no seals at all fails this way too, unless all its events are in one hour.
+  events but has no seal fails once the warehouse also holds a later hour, with events or only
+  seals (so this one was exported in full), and the hour closed more than `SEAL_GRACE_US` ago.
+  The newest exported hour is never required: the warehouse cannot tell whether it was
+  exported in full. Hours before the earliest sealed hour are outside the sealer's coverage (a
+  first export writes a document's whole timeline, older than the feed keeps): they are
+  counted as `hours_before_seal_coverage`, not failed. A warehouse with events and no seals at
+  all has no coverage to start from and fails, unless all its events are in one hour.
 
 Events written from `doc_timeline` because their feed row was missing (`feed_backfilled`) are
 not covered by any seal, unless the feed row landed after export: each choice the seals'
 counts allow is tried (`_best_cover`), and a shard-hour with too many choices to search is
-counted as undecided, not failed.
+counted as undecided, not failed, though its seals' other checks (hashes, numbering, late seals)
+still fail it.
 """
 
 from __future__ import annotations
@@ -49,6 +53,9 @@ MAX_COVER_CHOICES = 4096  # choices of backfilled events _best_cover tries for o
 # the sealer settles 10 minutes after an hour closes and may run hourly; the exporter copies
 # the seals on its next pass. An hour closed longer than this should have its seals here.
 SEAL_GRACE_US = 2 * HOUR_US
+# the checks of verify_shard_hour whose outcome depends on which backfilled events are sealed:
+# the hour seal's (seal_no 0) count and root; late seals list their events by id
+_CHOICE_DEPENDENT = {(0, "all_events_sealed"), (0, "merkle_root")}
 
 
 class WarehouseCheck(BaseModel):
@@ -124,7 +131,8 @@ def _best_cover(seals, leaves: list[Leaf], maybe: list[Leaf], shard: int) -> tup
     was lost. One a late seal lists is sealed. Of the others, exactly as many as the seals'
     event counts leave room for are sealed, and each choice of that many is tried; the hour
     passes if any choice recomputes every root. With more than MAX_COVER_CHOICES choices the
-    search is not run: the hour is reported undecided (the second value), never failed.
+    search is not run: the hour seal's root is reported undecided (the second value), never
+    failed, and the failures no choice can change are still returned.
     """
     from itertools import combinations
     from math import comb
@@ -141,7 +149,10 @@ def _best_cover(seals, leaves: list[Leaf], maybe: list[Leaf], shard: int) -> tup
     if not 0 <= k < len(free):
         return first, False  # no choice fits the counts: the roots cannot recompute
     if comb(len(free), k) > MAX_COVER_CHOICES:
-        return [SealCheck("cover_undecided", True, shard)], True
+        # only the hour seal's root and count depend on the choice; every other failure (a seal's
+        # own hash, its numbering, a late seal's events and root) stands whichever events it holds
+        kept = [c for c in first if not c.ok and (c.seal_no, c.name) not in _CHOICE_DEPENDENT]
+        return [*kept, SealCheck("cover_undecided", True, shard)], True
     for keep in combinations(free, k):
         res = verify_shard_hour(seals, base + list(keep), shard=shard)
         if all(c.ok for c in res):
@@ -324,10 +335,16 @@ def verify_warehouse(
     sealed_hours = {b for b, _ in by_hour}
     # per shard: a sealed hour with one shard's seals missing leaves that shard's events unchecked
     missing = {(b, s) for (b, s) in [*leaves, *maybe] if (b, s) not in by_hour}
-    newest = max((b for b, _ in [*leaves, *maybe]), default=None)
-    late = {(b, s) for (b, s) in missing if b != newest and bucket_end_us(b) + SEAL_GRACE_US <= now}
+    # the sealer's coverage starts at the earliest sealed hour: an older hour (a document's early
+    # events exported from its timeline, or traffic from before the sealer ran) cannot be sealed
+    covered_from = min(sealed_hours, default=None)
+    before = {(b, s) for (b, s) in missing if covered_from is not None and b < covered_from}
+    # empty shard-hours are sealed and exported too, so a seal-only hour is a later exported hour
+    newest = max((b for b, _ in [*leaves, *maybe, *by_hour]), default=None)
+    late = {(b, s) for (b, s) in missing - before if b != newest and bucket_end_us(b) + SEAL_GRACE_US <= now}
     overdue = sorted(f"{b}/{s}" for (b, s) in late)
-    unsealed = sorted(f"{b}/{s}" for (b, s) in missing - late)
+    unsealed = sorted(f"{b}/{s}" for (b, s) in missing - before - late)
+    uncovered = sorted(f"{b}/{s}" for (b, s) in before)
     chain: list[SealCheck] = verify_links(seals) if seals else []
     stray = [f"{s.bucket}/{s.shard}:{s.seal_no}" for s in seals if not 0 <= s.shard < FEED_SHARDS]
     checks += [
@@ -337,6 +354,9 @@ def verify_warehouse(
         _check("seals_overdue", overdue),
         WarehouseCheck(
             name="hours_not_yet_sealed", ok=True, count=len(unsealed), examples=unsealed[:MAX_LISTED]
+        ),
+        WarehouseCheck(
+            name="hours_before_seal_coverage", ok=True, count=len(uncovered), examples=uncovered[:MAX_LISTED]
         ),
         WarehouseCheck(
             name="seal_roots_undecided", ok=True, count=len(undecided), examples=undecided[:MAX_LISTED]

@@ -233,13 +233,19 @@ names a shard outside the feed, and that each shard's seals form one chain with 
 late seal of 23:00 is chained after the next day's first seals.
 Because the sealer seals every shard of every closed hour, empty ones included, `verify
 warehouse` also fails a shard-hour that holds events but has no seal (`seals_overdue`) once
-the hour closed more than two hours ago and the warehouse holds a later hour. The newest
-exported hour is never required, since the warehouse cannot tell whether it was exported in
-full; other unsealed shard-hours are counted as `hours_not_yet_sealed`. A backfilled event is
+the hour closed more than two hours ago and the warehouse holds a later hour, with events or
+only the seals of empty shard-hours. The newest exported hour is never required, since the
+warehouse cannot tell whether it was exported in full; other unsealed shard-hours are counted
+as `hours_not_yet_sealed`. Hours before the earliest sealed hour are outside the sealer's
+coverage (a first export writes each document's whole timeline, older than the feed keeps, and
+the sealer cannot seal what the feed no longer holds): they are counted as
+`hours_before_seal_coverage` and do not fail. A warehouse with events and no seals at all has
+no coverage to start from, and fails unless all its events are in one hour. A backfilled event is
 sealed only if its feed row landed after export, so for each shard-hour the warehouse check
 takes every backfilled event a late seal lists as sealed and tries each choice of the others
 that the seals' event counts allow. More than 4,096 choices are not searched: the shard-hour
-is counted as `seal_roots_undecided`, which does not fail.
+is counted as `seal_roots_undecided`, which does not fail, while its seals' other checks (each
+seal's hash, the numbering, every late seal's events and root) still run and still fail it.
 
 ## 5. The analysis model
 
@@ -285,6 +291,11 @@ whose last stage change is older than that drops out of it; `documents` has ever
 - **Seals prove the feed, not the timeline.** An event whose feed row was lost is exported
   (backfilled) but sealed by no seal. `verify warehouse` counts these
   (`events_without_feed_row`) and does not fail on them.
+- **Seal coverage starts at the earliest sealed hour in the warehouse.** The warehouse does
+  not know when the sealer started, so the earliest hour it holds seals for stands in. Losing
+  the earliest hours' seals for every shard would move that start later and exempt those hours;
+  the file checks (manifest digests, the Iceberg snapshot's files) are what catch a removed
+  seal file.
 - **The chain head is not anchored outside the archive.** Someone able to rewrite every seal
   from some point on could forge a consistent chain. Publishing the latest seal hash
   elsewhere (a log, a signed note) closes that, and is a follow-up.
