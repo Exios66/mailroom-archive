@@ -108,6 +108,9 @@ async def target():
 
 
 def follower(path, target, cursors=None, **kwargs):
+    # A fixed clock near STAMP, so the overlap tests do not change behaviour as STAMP ages
+    # past the replay-safe interval.
+    kwargs.setdefault("clock", lambda: datetime(2026, 11, 20, 13, 0, tzinfo=UTC))
     return Follower(SQLiteSource(path), target[1], cursors or MemoryCursors(), name="pipeline-a", **kwargs)
 
 
@@ -331,6 +334,20 @@ async def test_old_seq_cursor_on_an_idle_source_replays_nothing_and_keeps_new_ro
     await f.poll_once()
     parent(sql, identity="new", doc="doc-b", timestamp=stamp(0))
     await f.poll_once()
+    assert followed(target[0]) == {"new"}
+
+
+async def test_overlap_never_rescans_rows_older_than_ingest_remembers(sql, target):
+    # Review finding: a time cursor saved more than 90 days ago re-scanned its overlap and
+    # re-archived acknowledged rows whose idempotency records had expired. Strict forward
+    # paging still follows the rows written since.
+    unified(sql)
+    parent(sql, identity="earlier", doc="doc-a", timestamp=stamp(120.002))
+    parent(sql, identity="acknowledged", doc="doc-a", timestamp=stamp(120))
+    parent(sql, identity="new", doc="doc-b", timestamp=stamp(0))
+    cursors = MemoryCursors()
+    cursors.positions["follower:pipeline-a:audit_log_by_time"] = json.dumps([stamp(120), "acknowledged"])
+    await follower(sql, target, cursors, clock=lambda: NOW).poll_once()
     assert followed(target[0]) == {"new"}
 
 

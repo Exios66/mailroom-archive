@@ -90,18 +90,30 @@ class Follower:
         ingest still recognises: those at most REPLAY_SAFE_SECONDS old. Rows a seq cursor
         missed before that stay missed.
         """
-        newest = datetime.fromisoformat(str(end[0]))  # type: ignore[index]
-        if newest.tzinfo is None:
-            newest = newest.replace(tzinfo=UTC)
-        window = REPLAY_SAFE_SECONDS - max(0, int((self.clock() - newest).total_seconds()))
+        window = REPLAY_SAFE_SECONDS - self._age_seconds(end)
+        if window <= self.overlap_seconds:
+            return end  # every row is older than ingest's memory: replay none
         # Shifted in the source's own timestamp format. The pass then re-scans the overlap
         # behind it, so the start sits that far later: the re-scan begins at end - window.
-        # When every row is older than ingest's memory it begins a second past the newest
-        # row, so none is replayed; new rows carry current times, far past that.
-        shift = window - self.overlap_seconds if window > 0 else -(self.overlap_seconds + 1)
-        start = overlap_start(end, shift)
+        start = overlap_start(end, window - self.overlap_seconds)
         assert start is not None
         return start
+
+    def _age_seconds(self, position: Position) -> int:
+        stamp = datetime.fromisoformat(str(position[0]))  # type: ignore[index]
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        return max(0, int((self.clock() - stamp).total_seconds()))
+
+    def _rescan_from(self, position: Position | None) -> Position | None:
+        """Where a pass starts: the overlap behind the cursor, unless that reaches rows
+        older than ingest still recognises, which it would archive again as new history.
+        Then it pages strictly forward from the cursor."""
+        if isinstance(position, tuple) and self._age_seconds(position) + self.overlap_seconds > (
+            REPLAY_SAFE_SECONDS
+        ):
+            return position
+        return overlap_start(position, self.overlap_seconds)
 
     async def poll_once(self) -> PollResult:
         result = PollResult()
@@ -126,7 +138,7 @@ class Follower:
             ):
                 position = self._resume_point(end)
             high = position
-            after = overlap_start(position, self.overlap_seconds)
+            after = self._rescan_from(position)
             while True:
                 with self.source.snapshot() as snapshot:
                     page = next(
