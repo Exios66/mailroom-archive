@@ -130,7 +130,7 @@ def _best_cover(seals, leaves: list[Leaf], maybe: list[Leaf], shard: int) -> lis
 
 def _iceberg_files(root: Path, snapshot_id: int | None):
     """File checks for one Iceberg snapshot, and its readable events and seals files."""
-    from ..export.iceberg import open_tables, paired_seals_snapshot
+    from ..export.iceberg import local_path, open_tables, paired_seals_snapshot
 
     events, seals = open_tables(root, create=False)
     if events is None:
@@ -146,7 +146,7 @@ def _iceberg_files(root: Path, snapshot_id: int | None):
             continue
         for task in table.scan(snapshot_id=s.snapshot_id).plan_files():
             f = task.file
-            path = Path(f.file_path.removeprefix("file://"))
+            path = Path(local_path(f.file_path))
             if task.delete_files:
                 deletes.append(path.name)
             if not path.exists():

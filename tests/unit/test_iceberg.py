@@ -51,6 +51,19 @@ async def test_both_outputs_hold_the_same_rows_and_verify(world):
     assert v.ok and v.events == 36 and v.snapshot is not None, [c for c in v.checks if not c.ok]
 
 
+async def test_warehouse_under_a_path_that_needs_percent_encoding(world):
+    """Regression (PR 5 review): with a space or a percent sign in the root, the encoded
+    warehouse URI put data files in an encoded sibling directory outside the warehouse."""
+    store, feed, blobs, tmp, t = world
+    root = tmp / "a dir%20with space"
+    await run(store, feed, root, t + 10 * MIN, fmt="iceberg", blobs=blobs)(since_us=t - HOUR_US)
+    assert list((root / "iceberg").rglob("*.parquet"))  # data files under the root, not beside it
+    assert [p.name for p in tmp.iterdir()] == [root.name]
+    assert count(root, "iceberg") == 36
+    v = verify_warehouse(root, "iceberg")
+    assert v.ok and v.events == 36, [c for c in v.checks if not c.ok]
+
+
 async def test_iceberg_only_writes_no_plain_parquet(world):
     store, feed, blobs, root, t = world
     await run(store, feed, root, t + 10 * MIN, fmt="iceberg", blobs=blobs)(since_us=t - HOUR_US)

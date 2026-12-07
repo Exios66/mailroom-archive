@@ -124,21 +124,28 @@ SELECT * FROM read_parquet(getvariable('archive_root') || '/seals/*/*.parquet', 
 """
 
 COVERAGE_VIEW = """
--- check: sealed event counts against the exported events that came through the feed
+-- check: sealed event counts against the exported events. A row exported from doc_timeline
+-- because its feed row was missing (feed_backfilled) is sealed if the feed row landed later
+-- and unsealed if it was lost, so a shard-hour matches when the sealed count lies between the
+-- feed rows alone and the feed rows plus the backfilled ones (verify warehouse decides which).
 CREATE OR REPLACE VIEW seal_coverage AS
 WITH sealed AS (
     SELECT bucket, shard, sum(event_count) AS sealed_events, count(*) AS seals
     FROM seals GROUP BY ALL
 ), exported AS (
-    SELECT strftime(ingested_at, '%Y%m%d%H') AS bucket, feed_shard AS shard, count(*) AS exported_events
-    FROM events WHERE NOT feed_backfilled GROUP BY ALL
+    SELECT strftime(ingested_at, '%Y%m%d%H') AS bucket, feed_shard AS shard,
+           count(*) FILTER (WHERE NOT feed_backfilled) AS exported_events,
+           count(*) FILTER (WHERE feed_backfilled)     AS backfilled_events
+    FROM events GROUP BY ALL
 )
 SELECT coalesce(s.bucket, e.bucket) AS bucket,
        coalesce(s.shard, e.shard)   AS shard,
        coalesce(s.seals, 0)         AS seals,
        coalesce(s.sealed_events, 0) AS sealed_events,
        coalesce(e.exported_events, 0) AS exported_events,
-       coalesce(s.sealed_events, 0) = coalesce(e.exported_events, 0) AS matches
+       coalesce(e.backfilled_events, 0) AS backfilled_events,
+       coalesce(s.sealed_events, 0) BETWEEN coalesce(e.exported_events, 0)
+           AND coalesce(e.exported_events, 0) + coalesce(e.backfilled_events, 0) AS matches
 FROM sealed AS s FULL OUTER JOIN exported AS e USING (bucket, shard);
 """
 
@@ -183,7 +190,7 @@ GROUP BY ALL
 ORDER BY t.doc_type, t.outcome""",
     ),
     "A3": (
-        "documents stuck: latest stage not terminal and older than 1 hour",
+        "documents stuck: latest stage not terminal, older than 1 hour, changed in the last 30 days",
         """
 WITH latest AS (
     -- design 6.5b: the newest observation wins (whole milliseconds), then the later seq
@@ -280,7 +287,7 @@ class IcebergState:
 def iceberg_state(root: Path, *, snapshot_id: int | None = None, as_of_ms: int | None = None) -> IcebergState:
     """The data files of one Iceberg snapshot: the current one, a given id, or the one current
     at `as_of_ms`. Seals are read as of the same moment as events."""
-    from ..export.iceberg import WATERMARK_PROP, open_tables, paired_seals_snapshot
+    from ..export.iceberg import WATERMARK_PROP, local_path, open_tables, paired_seals_snapshot
 
     events, seals = open_tables(root, create=False)
     if events is None:
@@ -306,7 +313,7 @@ def iceberg_state(root: Path, *, snapshot_id: int | None = None, as_of_ms: int |
             raise ValueError(
                 f"{table.name()} snapshot {s.snapshot_id} has delete files; this reader needs none"
             )
-        return [task.file.file_path.removeprefix("file://") for task in tasks]
+        return [local_path(task.file.file_path) for task in tasks]
 
     wm = None
     for s in [x for x in events.snapshots() if at_ms is None or x.timestamp_ms <= at_ms]:

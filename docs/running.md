@@ -132,7 +132,15 @@ uv run mailroom-archive verify seal 2026120714        # one hour's seals against
 
 Each pass prints a JSON report. A single run exits 1 when something needs attention; with
 `--every` the command keeps running and logs `archive_pass_failed` at error level instead, so
-alert on that log line, or run single passes from cron or a timer to alert on exit codes. The warehouse holds
+alert on that log line, or run single passes from cron or a timer to alert on exit codes.
+
+The feed keeps 14 days. An exporter more than 13 days behind fails with `ttl_risk`; one more
+than 14 days behind (`feed_expired`) exports nothing and keeps its watermark, since events
+whose feed rows have expired would otherwise be skipped for good. To accept that gap, delete
+the cursor (`DELETE FROM <keyspace>.cursors WHERE name = 'exporter.events'`) and run
+`export --since <time>` from the oldest hour you still want. Documents touched since then are
+exported whole from their timelines; the others wait for the full `doc_timeline` reconcile,
+which is not built yet. The warehouse holds
 document content, so keep it on an encrypted volume like the blob store. Design, choices and
 limits: [the analysis layer](superpowers/specs/2026-12-07-archive-analysis-layer.md).
 

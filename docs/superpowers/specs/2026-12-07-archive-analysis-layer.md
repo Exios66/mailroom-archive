@@ -64,6 +64,8 @@ end that an output lacks is written. That backfills any hole in a document, wher
 when it was exported. For an event older than the window the feed is asked directly, so a row
 whose feed row exists is never mislabelled. If a feed row disagrees with the timeline
 (another `event_id` or `event_hash`), the timeline wins and `feed_mismatch` fails the pass.
+The head is read before the rows: both are written in one single-partition batch, so a head
+past the last row means rows are missing, and `head_ahead` fails the pass.
 
 **Reconciliation.** Every pass compares, for each whole closed hour in the window and the six
 hours before it, the feed's event ids per hour with each output's. Feed rows an output lacks
@@ -73,7 +75,10 @@ are exported on the spot (`repaired`). Rows in the warehouse with no feed row ar
 which fails the pass.
 
 **Expiry guard.** The feed keeps 14 days. A watermark more than 13 days old sets `ttl_risk`
-and fails the pass, a day before rows can expire unexported. The first run starts as far back
+and fails the pass, a day before rows can expire unexported. Once the window would start past
+the 14 days (`feed_expired`), the pass exports nothing and holds the watermark: walking on
+would move it over events whose feed rows are gone. A person decides what then
+(`docs/running.md`). The first run starts as far back
 as the feed still holds whole hours (14 days less an hour) unless `--since` says otherwise; so
 does the sealer's.
 
@@ -145,6 +150,9 @@ complete warehouse, and the manifest's SHA-256 per file makes the copy verifiabl
   `read_parquet`. That needs no DuckDB extension (the `iceberg` extension is downloaded at
   run time, which an offline or locked-down machine cannot do); where it can be installed,
   DuckDB's own `iceberg_scan` reads the same tables.
+- The catalog's warehouse location is an unencoded `file://` path: pyiceberg's file IO does
+  not percent-decode one, so an encoded root (a space or `%` in it) put data files in a
+  sibling directory. A root may not contain `?` or `#`.
 
 Best for: safe concurrent reading, time travel, and schema evolution through table metadata,
 and it is what most query engines (Spark, Trino, Snowflake, DuckDB) now read natively.
@@ -197,7 +205,7 @@ The views form a small star around one fact table. Each has a stated grain:
 | `stage_changes`, `node_visits`, `corrections` | typed facts (payload fields as columns) | `(doc_id, seq)` |
 | `documents` | dimension: latest values per document, arrival time, head, event count | `doc_id` |
 | `seals` | fact | `(bucket, shard, seal_no)` |
-| `seal_coverage` | check: sealed counts against exported feed events | `(bucket, shard)` |
+| `seal_coverage` | check: sealed counts against exported events; matches when the sealed count lies between the feed rows and the feed rows plus the backfilled ones | `(bucket, shard)` |
 
 Sessions run in UTC, matching the partitions. Typed views keep `date` and `hour` so filters on
 them prune files. A1 to A8 are the design's standard queries (§8.3), adapted to these views;
@@ -206,7 +214,8 @@ counts arrivals by when they happened, as the design says; A1b, added here, coun
 archive ingest time, so a backlog replayed late shows as current load. A3
 picks each document's current stage as the archive does (design §6.5b): the newest
 observation in whole milliseconds, then the later `seq`, so a replayed older stage change does
-not count as the current stage.
+not count as the current stage. A3 keeps the design's 30-day partition filter, so a document
+whose last stage change is older than that drops out of it; `documents` has every document.
 
 ## 6. Trade-offs and known limits
 

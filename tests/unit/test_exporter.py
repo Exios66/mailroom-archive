@@ -10,7 +10,7 @@ from analysis_data import now_us, pin_ingest_clock, write_docs
 from fakes import FakeBlobs, FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
-from mailroom_archive.export.exporter import TTL_WARN_US, WATERMARK, Exporter
+from mailroom_archive.export.exporter import FEED_TTL_US, TTL_WARN_US, WATERMARK, Exporter
 from mailroom_archive.export.schema import EVENTS, SchemaDrift
 from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.export.warehouse import MANIFEST, Warehouse, WarehouseLocked, file_sha256
@@ -127,6 +127,11 @@ async def test_row_backfilled_before_its_feed_row_appeared_still_verifies_agains
     await exporter(store, feed, root, at, blobs).run_pass()
     v = verify_warehouse(root)
     assert v.ok and v.events_without_feed_row == 1, failed(v)
+    # regression (PR 5 review): the coverage view called this sealed, backfilled hour a mismatch
+    from mailroom_archive.analyze.views import connect
+
+    coverage = connect(root, "parquet").execute("SELECT bool_and(matches) FROM seal_coverage").fetchall()
+    assert coverage == [(True,)]
 
 
 async def test_altered_feed_row_is_flagged_and_timeline_wins(world):
@@ -287,6 +292,25 @@ async def test_watermark_near_the_feed_ttl_is_flagged(world):
     feed.cursors[WATERMARK] = str(t - TTL_WARN_US - HOUR_US)
     rep = await exporter(store, feed, root, t, blobs).run_pass()
     assert rep.ttl_risk and not rep.ok
+
+
+async def test_watermark_past_the_feed_ttl_is_held_not_advanced(world):
+    """Regression (PR 5 review): a pass whose window began past the feed TTL walked on and
+    moved the watermark over events whose feed rows were already gone."""
+    store, feed, blobs, root, t = world
+    stale = str(t - FEED_TTL_US - HOUR_US)
+    feed.cursors[WATERMARK] = stale
+    rep = await exporter(store, feed, root, t, blobs).run_pass()
+    assert rep.feed_expired and not rep.ok and rep.events_written == 0
+    assert feed.cursors[WATERMARK] == stale
+
+
+async def test_timeline_rows_missing_below_the_head_fail_the_pass(world):
+    """Regression (PR 5 review): a head past the last timeline row was only logged."""
+    store, feed, blobs, root, t = world
+    del store.rows["doc-2"][6]  # the head still says seq 6
+    rep = await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.head_ahead == 1 and not rep.ok
 
 
 async def test_second_exporter_on_the_same_root_is_refused(tmp_path):

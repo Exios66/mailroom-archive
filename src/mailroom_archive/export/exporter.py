@@ -100,6 +100,7 @@ class ExportReport:
     compaction_skipped: int = 0
     seal_days: int = 0
     ttl_risk: bool = False
+    feed_expired: bool = False  # the window starts past the feed TTL: the pass refused to move on
     recovered: dict[str, dict[str, int]] = field(default_factory=dict)
     reconciled_hours: int = 0  # (hour, output) pairs compared; only non-empty ones are listed
     reconcile: list[BucketReconcile] = field(default_factory=list)
@@ -108,8 +109,10 @@ class ExportReport:
     def ok(self) -> bool:
         return (
             not self.ttl_risk
+            and not self.feed_expired
             and not self.feed_mismatch
             and not self.payload_missing
+            and not self.head_ahead
             and all(r.ok for r in self.reconcile)
         )
 
@@ -156,7 +159,12 @@ class Exporter:
                     rep.ttl_risk = True
                     log.error("archive_export_ttl_risk", watermark_us=wm, behind_hours=(now - wm) // HOUR_US)
             rep.window_from_us, rep.window_to_us = start, cutoff
-            if start <= cutoff:
+            if wm is not None and start < now - FEED_TTL_US:
+                # feed rows older than the TTL are gone: walking on would advance the watermark
+                # over events it never saw. Stop here until a person decides (docs/running.md).
+                rep.feed_expired = True
+                log.error("archive_export_feed_expired", watermark_us=wm, behind_hours=(now - wm) // HOUR_US)
+            elif start <= cutoff:
                 for b in buckets_between(start, cutoff):
                     cs, ce = max(start, bucket_start_us(b)), min(cutoff, bucket_end_us(b) - 1)
                     rows = await self._read_window(b, cs, ce)
@@ -170,7 +178,8 @@ class Exporter:
                 done, skipped = s.compact(closed_before)
                 rep.compacted_hours += done
                 rep.compaction_skipped += skipped
-            await self._export_seals(start, cutoff, rep)
+            if not rep.feed_expired:
+                await self._export_seals(start, cutoff, rep)
         log.info("archive_export_pass", **{k: v for k, v in rep.to_dict().items() if k != "reconcile"})
         return rep
 
@@ -203,8 +212,10 @@ class Exporter:
         out: dict[str, dict[str, list[dict]]] = {s.name: {} for s in self.sinks}
         written = 0
         for doc_id in docs:
-            events = await self.timeline.timeline(doc_id)
+            # head first: the row and the head are written in one single-partition batch, so a
+            # timeline read after the head sees every row up to head.seq; fewer means rows are lost
             head = await self.timeline.get_head(doc_id)
+            events = await self.timeline.timeline(doc_id)
             if events and head.seq > events[-1].seq:
                 rep.head_ahead += 1
                 log.error("archive_export_head_ahead", doc_id=doc_id, head_seq=head.seq)

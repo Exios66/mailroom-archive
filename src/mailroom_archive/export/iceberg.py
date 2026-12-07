@@ -51,10 +51,17 @@ def _iso(us: int) -> str:
 
 def catalog(root: Path):
     from pyiceberg.catalog.sql import SqlCatalog
+    from sqlalchemy.engine import URL
 
-    d = Path(root) / "iceberg"
+    d = (Path(root) / "iceberg").resolve()
+    if "?" in str(d) or "#" in str(d):
+        raise ValueError(f"warehouse path may not contain '?' or '#': {d}")
     d.mkdir(parents=True, exist_ok=True)
-    return SqlCatalog(NAMESPACE, uri=f"sqlite:///{d / 'catalog.db'}", warehouse=d.resolve().as_uri())
+    # URL.create escapes the path, so a root with a space or a percent sign opens the right file
+    uri = URL.create("sqlite", database=str(d / "catalog.db")).render_as_string(hide_password=False)
+    # pyiceberg's file IO takes a file URI's path as is, without percent-decoding it, so the
+    # warehouse is given unencoded (Path.as_uri() would put data files in an encoded sibling)
+    return SqlCatalog(NAMESPACE, uri=uri, warehouse=f"file://{d}")
 
 
 def open_tables(root: Path, *, create: bool):
@@ -82,6 +89,14 @@ def open_tables(root: Path, *, create: bool):
         f"{NAMESPACE}.seals", schema=SEALS, properties={**TABLE_PROPS, VERSION_PROP: str(SEALS_VERSION)}
     )
     return cat.load_table(f"{NAMESPACE}.events"), seals
+
+
+def local_path(uri: str) -> str:
+    """A catalog data-file location as the local path pyiceberg wrote it to: the URI's path,
+    taken as is (pyiceberg's file IO does not percent-decode it either)."""
+    from urllib.parse import urlparse
+
+    return urlparse(uri).path if uri.startswith("file:") else uri
 
 
 def paired_seals_snapshot(events, seals, snap):
