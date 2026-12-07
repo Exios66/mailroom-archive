@@ -6,13 +6,23 @@ Every value here is synthetic: hex document ids, token node names, no document t
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
 from mailroom_record import BlobStore, EventLog, Run, seal_run
 
-from mailroom_archive.dojo.store import BATCH_ROWS, Absent, DocRow, EventRow, RunRow
+from mailroom_archive.dojo.store import (
+    BATCH_ROWS,
+    Absent,
+    DocRow,
+    EventRow,
+    RunLookup,
+    RunRow,
+    created_time,
+    document_key,
+)
 from mailroom_archive.store.session import StoreUnavailable
 
 DOC_A = "a" * 64
@@ -20,7 +30,9 @@ DOC_B = "b" * 64
 DOC_C = "c" * 64
 
 
-def record_store(root: Path, run_id: str = "r1", *, backend: str = "mock") -> SimpleNamespace:
+def record_store(
+    root: Path, run_id: str = "r1", *, backend: str = "mock", created_at: str = "2026-12-01T12:00:00Z"
+) -> SimpleNamespace:
     """An empty record store under ``root`` holding one run header."""
     blobs = BlobStore(root)
     log = EventLog(root, blobs)
@@ -40,7 +52,7 @@ def record_store(root: Path, run_id: str = "r1", *, backend: str = "mock") -> Si
             document_ids=[DOC_A, DOC_B],
             caps={},
             signed_by=None,
-            created_at="2026-12-01T12:00:00Z",
+            created_at=created_at,
             source={},
         )
     )
@@ -62,9 +74,15 @@ def append(rec: SimpleNamespace, doc_id: str, n: int, writer: str = "w0", node: 
             )
 
 
-def sealed_run(root: Path, run_id: str = "r1", sizes: dict[str, int] | None = None) -> SimpleNamespace:
+def sealed_run(
+    root: Path,
+    run_id: str = "r1",
+    sizes: dict[str, int] | None = None,
+    *,
+    created_at: str = "2026-12-01T12:00:00Z",
+) -> SimpleNamespace:
     """A run with one chain per document (``DOC_A``: 3, ``DOC_B``: 2 by default), sealed once."""
-    rec = record_store(root, run_id)
+    rec = record_store(root, run_id, created_at=created_at)
     for doc, n in (sizes or {DOC_A: 3, DOC_B: 2}).items():
         append(rec, doc, n)
     seal_run(rec.log, run_id)
@@ -87,6 +105,9 @@ class FakeRunStore:
         self.fail_events_after: int | None = None  # put_events calls that succeed before an outage
         self.tamper = None  # callable(EventRow) -> EventRow | None (None drops the row)
         self.before_cas = None  # callable(store), run once before the next cas_run: a racing writer
+        self.by_doc: dict[bytes, dict[str, RunLookup]] = {}  # content_sha256 -> run_id -> lookup
+        self.by_day: dict[date, dict[str, RunLookup]] = {}  # day -> run_id -> lookup
+        self.fail_lookups_after: int | None = None  # lookup rows written before an outage
 
     async def get_run(self, run_id: str) -> RunRow | None:
         return self.runs.get(run_id)
@@ -138,6 +159,39 @@ class FakeRunStore:
     async def chain(self, run_id: str, doc_id: str) -> list[EventRow]:
         rows = self.events.get((run_id, doc_id), {})
         return [rows[s] for s in sorted(rows)]
+
+    async def put_lookups(self, run_row: RunLookup, doc_ids) -> int:
+        def write() -> None:  # one row; an injected outage can land between any two
+            if self.fail_lookups_after is not None:
+                if self.fail_lookups_after == 0:
+                    self.fail_lookups_after = None
+                    raise StoreUnavailable("injected outage")
+                self.fail_lookups_after -= 1
+
+        created = created_time(run_row.created_at)
+        write()
+        self.by_day.setdefault(created.date(), {})[run_row.run_id] = run_row
+        n = 0
+        for doc_id in sorted(set(doc_ids)):
+            key = document_key(doc_id)
+            if key is not None:
+                write()
+                self.by_doc.setdefault(key, {})[run_row.run_id] = RunLookup(
+                    run_row.run_id, run_row.created_at, run_row.kind, run_row.origin
+                )
+                n += 1
+        return n
+
+    async def runs_for_document(self, content_sha256: bytes) -> list[RunLookup]:
+        rows = self.by_doc.get(content_sha256, {}).values()
+        return sorted(rows, key=lambda r: (-created_time(r.created_at).timestamp(), r.run_id))
+
+    async def runs_on_day(self, day: date, kind: str | None = None) -> list[RunLookup]:
+        rows = [r for r in self.by_day.get(day, {}).values() if kind is None or r.kind == kind]
+        return sorted(rows, key=lambda r: (r.kind, -created_time(r.created_at).timestamp(), r.run_id))
+
+    async def imported_runs(self) -> list[RunRow]:
+        return [r for r in self.runs.values() if r.status == "imported"]
 
 
 class ExplodingStore:

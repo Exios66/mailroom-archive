@@ -121,12 +121,16 @@ The archive can hold copies of the Mailroom Dojo's runs: the append-only, hash-c
 Turn it on with `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED=true` and point
 `MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` at a record store. While it is off, `dojo sync` and
 `dojo follow` exit 0 without connecting to anything, and the `dojo_*` tables stay empty.
-The tables come from migration `0003_dojo_runs`, which `schema migrate` applies either way.
+The tables come from migrations `0003_dojo_runs` and `0004_dojo_run_lookups`, which
+`schema migrate` applies either way.
 
 ```bash
 uv run mailroom-archive dojo sync              # one pass; exit 1 if a run is refused or mismatched
 uv run mailroom-archive dojo follow            # a pass every MAILROOM_ARCHIVE_DOJO_POLL_SECONDS
 uv run mailroom-archive dojo verify <run_id>   # re-check an imported run from Cassandra alone
+uv run mailroom-archive dojo runs --doc <sha256>               # indexed runs of a document, with status
+uv run mailroom-archive dojo runs --day 2026-12-01 [--kind K]  # indexed runs created that UTC day
+uv run mailroom-archive dojo reindex           # fill the lookups for runs imported before 0004
 ```
 
 The follower reads the record store and never writes to it. For each run it checks the
@@ -159,6 +163,21 @@ import cannot overwrite the run's state. A follower that loses either race repor
 `busy` and tries again on its next pass. A document's head in `dojo_run_docs` only moves
 forward, so an import bounded by an older seal that finishes late cannot pull it back. A run that differs from the one the archive already holds under that id is reported as
 `refused`, and the archive's row and events stay as they are.
+
+Two lookups index runs without scanning `dojo_runs`. `dojo_runs_by_doc` is keyed by the
+document's content SHA-256 as bytes (the record's `doc_id`), the same key as `blobs` and
+`sightings_by_sha`, so a document in the archive leads straight to the runs that processed it;
+it lists newest first. `dojo_runs_by_day` is keyed by the UTC day of the run's `created_at`, with
+the run's kind as the first clustering column: a day lists its runs grouped by kind, newest first
+within each kind, and `--kind` narrows it to one. Both hold only values from the run header,
+which never change for a run. The follower writes them after a clean readback and just before
+it marks the run `imported`, so a run marked `imported` always has them. A run is indexed once
+one of its imports reads back clean, and stays indexed: `dojo runs` lists each indexed run with
+its current status from `dojo_runs`, which is `importing` when that last write was interrupted
+and `mismatch` when a later seal failed its readback. The run-level `_run` chain is not a
+document and gets no `dojo_runs_by_doc` row. Runs imported before `0004` get their lookups from
+`dojo reindex`, which reads only the archive and takes each run's documents from the seal stored
+with its `imported` row, never from the document rows a later import may be rewriting.
 
 Events written after the latest seal wait for the next seal. The record package is the
 optional `dojo` extra, pinned to one `mailroom-dojo` commit in `pyproject.toml`
