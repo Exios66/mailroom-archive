@@ -5,11 +5,11 @@ import secrets
 import uuid
 
 import pytest
-from analysis_data import now_us, write_docs
+from analysis_data import now_us, pin_ingest_clock, write_docs
 from cassandra_fixtures import PROFILE
 
 from mailroom_archive.blobs import FsBlobStore
-from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of, bucket_of_us
+from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
 from mailroom_archive.core.ids import event_id_us
 from mailroom_archive.export.exporter import Exporter
 from mailroom_archive.export.sinks import make_sinks
@@ -71,15 +71,13 @@ async def test_seal_and_chain_head_round_trip(ks_session, own_ks):
     assert (await feed.get_cursor(head_cursor(5))).endswith(s1.seal_hash.hex())
 
 
-async def test_write_seal_export_and_verify_end_to_end(ks_session, own_ks, tmp_path):
+async def test_write_seal_export_and_verify_end_to_end(ks_session, own_ks, tmp_path, monkeypatch):
+    pin_ingest_clock(monkeypatch)  # the traffic lands in one known hour, whatever the wall clock
     store, feed = TimelineStore(ks_session, own_ks), FeedStore(ks_session, own_ks)
     blobs = FsBlobStore(tmp_path / "blobs")
     t = now_us()
     await write_docs(store, 12, blobs=blobs, sim_run_id="it-run")
     rows = [r for s in range(16) for r in await feed.read_feed(bucket_of_us(t), s)]
-    last = max(rows, key=lambda r: event_id_us(r.event_id))
-    if bucket_of(last.event_id) != bucket_of_us(t):
-        pytest.skip("traffic straddled an hour boundary; rerun")
     assert len(rows) == 72
 
     at = bucket_end_us(bucket_of_us(t)) + HOUR_US

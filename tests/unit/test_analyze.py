@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from analysis_data import now_us, write_docs
+from analysis_data import now_us, pin_ingest_clock, write_docs
 from fakes import FakeBlobs, FakeFeed, FakeStore
 from typer.testing import CliRunner
 
@@ -15,6 +15,11 @@ from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.seal.sealer import Sealer
 
 runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _ingest_clock(monkeypatch):
+    pin_ingest_clock(monkeypatch)
 
 
 @pytest.fixture

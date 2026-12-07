@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from analysis_data import now_us, write_docs
+from analysis_data import now_us, pin_ingest_clock, write_docs
 from fakes import FakeBlobs, FakeFeed, FakeStore
 from typer.testing import CliRunner
 
@@ -23,6 +23,11 @@ MIN = 60_000_000
 
 def run(store, feed, root, at, fmt="both", blobs=None):
     return Exporter(feed, store, make_sinks(root, fmt), blobs=blobs, clock=lambda: at).run_pass
+
+
+@pytest.fixture(autouse=True)
+def _ingest_clock(monkeypatch):
+    pin_ingest_clock(monkeypatch)
 
 
 @pytest.fixture

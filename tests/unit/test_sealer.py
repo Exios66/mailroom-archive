@@ -4,7 +4,7 @@ import dataclasses
 import uuid
 
 import pytest
-from analysis_data import now_us, write_docs
+from analysis_data import now_us, pin_ingest_clock, write_docs
 from fakes import FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us, bucket_start_us
@@ -104,6 +104,11 @@ def test_chain_links_detect_fork_and_orphan():
 
 
 # ---- the sealer --------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _ingest_clock(monkeypatch):
+    pin_ingest_clock(monkeypatch)
 
 
 @pytest.fixture

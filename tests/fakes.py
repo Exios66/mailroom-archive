@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import time
 from collections import defaultdict
 from dataclasses import replace
 
@@ -123,7 +122,7 @@ class FakeStore:
                 stage=stage,
                 event_hash=ev.event_hash,
                 sim_run_id=sim_run_id,
-                write_us=time.time_ns() // 1000,
+                write_us=event_id_us(ev.event_id),  # WRITETIME: the write follows the minting
             )
         )
 

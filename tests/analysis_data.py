@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
+import uuid
 
 from mailroom_archive.core.models import EventIn
+from mailroom_archive.writer import pool as pool_module
 from mailroom_archive.writer.pool import ShardPool
 
 T0 = 1_763_650_000_000_000  # occurred_us base (2025-11-20)
@@ -95,5 +98,42 @@ async def write_docs(
     return ids
 
 
+_HOUR_US = 3_600_000_000
+_UUID_EPOCH_OFFSET = 0x01B21DD213814000  # 100-ns ticks from 1582-10-15 to the Unix epoch
+_pinned: dict | None = None  # the pinned ingest clock, while a test holds one
+
+
+def pin_ingest_clock(monkeypatch) -> None:
+    """Mint event ids from a test clock that starts 20 minutes into the previous UTC hour and
+    moves 1 ms per event, and make `now_us` read it.
+
+    Ingest time decides the feed hour, so tests that ran on the wall clock failed whenever their
+    writes and offsets (up to 40 minutes here) crossed an hour boundary.
+    """
+    real = time.time_ns() // 1000
+    state = {"us": real - real % _HOUR_US - _HOUR_US + 20 * 60_000_000}
+
+    def new_event_id() -> uuid.UUID:
+        state["us"] += 1000
+        ticks = state["us"] * 10 + _UUID_EPOCH_OFFSET
+        u = uuid.uuid1()  # clock sequence and node keep ids unique
+        return uuid.UUID(
+            fields=(
+                ticks & 0xFFFFFFFF,
+                (ticks >> 32) & 0xFFFF,
+                ((ticks >> 48) & 0x0FFF) | 0x1000,
+                u.clock_seq_hi_variant,
+                u.clock_seq_low,
+                u.node,
+            )
+        )
+
+    monkeypatch.setattr(pool_module, "new_event_id", new_event_id)
+    monkeypatch.setattr(sys.modules[__name__], "_pinned", state)
+
+
 def now_us() -> int:
+    """The pinned ingest clock, just after the last id it minted; else the wall clock."""
+    if _pinned is not None:
+        return _pinned["us"] + 1000
     return time.time_ns() // 1000
