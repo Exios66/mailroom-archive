@@ -322,12 +322,16 @@ def dojo_runs(
     kind: str | None = typer.Option(None, "--kind", help="with --day: only runs of this kind"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """List imported runs that touched a document, or that were created on a day, newest first."""
+    """List the runs recorded for a document or a day, newest first, with each run's status.
+
+    The follower records a run once its readback passes, just before it marks it imported, so
+    the status is usually ``imported``; it shows ``importing`` or ``mismatch`` when that write
+    was interrupted or a later seal failed its readback."""
     import dataclasses
     import json
     from datetime import date
 
-    from .dojo.store import DojoRunStore, RunLookup, document_key
+    from .dojo.store import DojoRunStore, RunLookup, document_key, with_status
     from .store.session import connect
 
     if (doc is None) == (day is None):
@@ -350,12 +354,7 @@ def dojo_runs(
         else:
             assert on is not None
             found = await store.runs_on_day(on, kind)
-        # The lookups hold header values only; the run's state is in dojo_runs.
-        out = []
-        for r in found:
-            row = await store.get_run(r.run_id)
-            out.append((r, row.status if row is not None else None))
-        return out
+        return await with_status(store, found)
 
     s = Settings()
     session = connect(s.cassandra_hosts, username=s.cassandra_username, password=s.cassandra_password)

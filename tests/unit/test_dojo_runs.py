@@ -1,5 +1,6 @@
 """The dojo run follower: the toggle, verify-before-import, the seal bound, and chain parity."""
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -27,10 +28,12 @@ from mailroom_archive.dojo.follower import DojoRunFollower
 from mailroom_archive.dojo.store import (
     BATCH_ROWS,
     DocRow,
+    RunLookup,
     RunRow,
     created_time,
     document_key,
     reindex,
+    with_status,
 )
 from mailroom_archive.store.session import StoreUnavailable
 
@@ -379,18 +382,21 @@ async def test_runs_that_did_not_import_are_not_listed(tmp_path):
     assert store.by_doc == {} and store.by_day == {}
 
 
-async def test_lookups_are_written_before_the_run_is_marked_imported(tmp_path):
-    """An outage between the two leaves the run unimported, so the next pass retries both:
-    a run marked imported always has its lookups."""
+@pytest.mark.parametrize("rows_written", [0, 1, 2], ids=["none", "day-only", "day-and-one-doc"])
+async def test_lookups_are_written_before_the_run_is_marked_imported(tmp_path, rows_written):
+    """An outage part way through the lookups leaves the run unimported, so the next pass
+    writes them all again: a run marked imported always has every lookup row."""
     rec = sealed_run(tmp_path / "rec")
     store = FakeRunStore()
-    store.fail_lookups = True
+    store.fail_lookups_after = rows_written
     with pytest.raises(StoreUnavailable):
         await follower(store, rec.root).sync_once()
     assert store.runs["r1"].status == "importing"
     [out] = await follower(store, rec.root).sync_once()
     assert out.status == "imported"
-    assert run_ids(await store.runs_for_document(bytes.fromhex(DOC_B))) == ["r1"]
+    for doc in (DOC_A, DOC_B):
+        assert run_ids(await store.runs_for_document(bytes.fromhex(doc))) == ["r1"]
+    assert run_ids(await store.runs_on_day(date(2026, 12, 1))) == ["r1"]
 
 
 async def test_a_document_lists_its_runs_newest_first(tmp_path):
@@ -441,3 +447,26 @@ def test_created_time_refuses_anything_but_utc_iso_with_z(bad):
 )
 def test_only_a_content_hash_is_a_document_key(doc_id, key):
     assert document_key(doc_id) == key
+
+
+async def test_listing_joins_each_runs_status_and_reads_them_concurrently():
+    """Regression (review of PR 6): one status read per listed run, awaited one after another.
+    Each read here waits until every read has started, so sequential reads time out."""
+    store = FakeRunStore()
+    store.runs["r1"] = RunRow(run_id="r1", status="imported")
+    store.runs["r2"] = RunRow(run_id="r2", status="mismatch")
+    found = [RunLookup(f"r{i}", "2026-12-01T12:00:00Z", "specialist_only") for i in (1, 2, 3)]
+    started, everyone = 0, asyncio.Event()
+    plain_get_run = store.get_run
+
+    async def get_run(run_id):
+        nonlocal started
+        started += 1
+        if started == len(found):
+            everyone.set()
+        await everyone.wait()
+        return await plain_get_run(run_id)
+
+    store.get_run = get_run
+    pairs = await asyncio.wait_for(with_status(store, found), timeout=1)
+    assert [(r.run_id, s) for r, s in pairs] == [("r1", "imported"), ("r2", "mismatch"), ("r3", None)]

@@ -107,7 +107,7 @@ class FakeRunStore:
         self.before_cas = None  # callable(store), run once before the next cas_run: a racing writer
         self.by_doc: dict[bytes, dict[str, RunLookup]] = {}  # content_sha256 -> run_id -> lookup
         self.by_day: dict[date, dict[str, RunLookup]] = {}  # day -> run_id -> lookup
-        self.fail_lookups = False  # an outage on the next put_lookups
+        self.fail_lookups_after: int | None = None  # lookup rows written before an outage
 
     async def get_run(self, run_id: str) -> RunRow | None:
         return self.runs.get(run_id)
@@ -161,15 +161,21 @@ class FakeRunStore:
         return [rows[s] for s in sorted(rows)]
 
     async def put_lookups(self, run_row: RunLookup, doc_ids) -> int:
-        if self.fail_lookups:
-            self.fail_lookups = False
-            raise StoreUnavailable("injected outage")
+        def write() -> None:  # one row; an injected outage can land between any two
+            if self.fail_lookups_after is not None:
+                if self.fail_lookups_after == 0:
+                    self.fail_lookups_after = None
+                    raise StoreUnavailable("injected outage")
+                self.fail_lookups_after -= 1
+
         created = created_time(run_row.created_at)
+        write()
         self.by_day.setdefault(created.date(), {})[run_row.run_id] = run_row
         n = 0
         for doc_id in sorted(set(doc_ids)):
             key = document_key(doc_id)
             if key is not None:
+                write()
                 self.by_doc.setdefault(key, {})[run_row.run_id] = RunLookup(
                     run_row.run_id, run_row.created_at, run_row.kind, run_row.origin
                 )

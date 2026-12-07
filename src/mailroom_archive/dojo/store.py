@@ -7,6 +7,7 @@ from the record, so the archive's core works without the ``dojo`` extra installe
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -228,7 +229,8 @@ class DojoRunStore:
             f"SELECT {cols} FROM {keyspace}.dojo_run_events_by_doc WHERE run_id = ? AND doc_id = ?"
         )
 
-        self._all_runs = p(f"SELECT {', '.join(RUN_COLUMNS)} FROM {keyspace}.dojo_runs")
+        # Only the small columns a reindex needs: not the header and seal blobs.
+        self._all_runs = p(f"SELECT status, {', '.join(LOOKUP_COLUMNS)} FROM {keyspace}.dojo_runs")
         # The lookup rows hold only values fixed for a run, so these are plain upserts: a
         # repeated or late write rewrites the same values.
         self._put_by_doc = p(
@@ -328,12 +330,18 @@ class DojoRunStore:
         return [RunLookup(**r) for r in rows]
 
     async def imported_runs(self) -> list[RunRow]:
-        """Every run whose status is ``imported``. Reads the whole ``dojo_runs`` table: for
-        ``dojo reindex``, not for a follower pass."""
+        """Every run whose status is ``imported``, with only its status and lookup values set.
+        Reads the whole ``dojo_runs`` table: for ``dojo reindex``, not for a follower pass."""
         rows = await run(self.s, self._all_runs)
-        return [
-            RunRow(**{**r, "problems": dict(r["problems"] or {})}) for r in rows if r["status"] == "imported"
-        ]
+        return [RunRow(**r) for r in rows if r["status"] == "imported"]
+
+
+async def with_status(store: DojoRunStore, found: list[RunLookup]) -> list[tuple[RunLookup, str | None]]:
+    """Each lookup with its run's status from ``dojo_runs`` (``None`` if the row is gone).
+    The lookups hold header values only. The reads run concurrently, not one round trip
+    after another."""
+    rows = await asyncio.gather(*(store.get_run(r.run_id) for r in found))
+    return [(r, row.status if row is not None else None) for r, row in zip(found, rows, strict=True)]
 
 
 async def reindex(store: DojoRunStore) -> tuple[int, int, int]:
