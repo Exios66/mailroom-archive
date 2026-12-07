@@ -13,9 +13,10 @@ every sink's lock:
    so a hole anywhere in a document (a failed feed write) is backfilled too. Rows are keyed by
    `(doc_id, seq)`, per sink: anything a sink already holds is skipped, so a re-run, an
    overlap, a crash or a sink catching up writes nothing twice. After each hour, every sink's
-   watermark moves up to it (never back). An event whose spilled payload the blob store cannot
-   supply is not written, nor are the later events of its document, and the walk stops before
-   the watermarks move past that hour, so a later pass retries it.
+   watermark moves up to it. An event whose spilled payload the blob store cannot supply is
+   not written, nor are the later events of its document; the walk stops there, and at the end
+   of the pass every watermark is kept before the window that brought that document in,
+   whichever step met it (the one time a watermark moves back), so each later pass retries it.
 3. **Reconcile.** For every closed hour in the window and the 6 hours before it, compare the
    feed's event ids with the warehouse's, per feed shard. Feed rows the warehouse lacks (a
    row that became visible after its window) are exported on the spot and counted.
@@ -153,12 +154,14 @@ class Exporter:
         self.feed, self.timeline, self.sinks, self.blobs = feed, timeline, list(sinks), blobs
         self.shards, self.settle_us, self.rescan_us, self.clock = shards, settle_us, rescan_us, clock
         self._wm: dict[str, int | None] = {}  # each sink's watermark, as this pass moves it
-        self._missing: set[tuple[str, int]] = set()  # (doc_id, seq) held back: payload missing
+        # (doc_id, seq) held back for its payload -> the start of the earliest window that
+        # reached its document (its feed rows there bring the document back into a walk)
+        self._missing: dict[tuple[str, int], int] = {}
 
     # ---- the pass ----------------------------------------------------------------------
     async def run_pass(self, *, since_us: int | None = None) -> ExportReport:
         rep = ExportReport(writes={s.name: 0 for s in self.sinks})
-        self._missing = set()
+        self._missing = {}
         with ExitStack() as stack:
             for s in self.sinks:
                 rep.recovered[s.name] = stack.enter_context(s.session())
@@ -193,8 +196,7 @@ class Exporter:
                     rep.feed_rows += len(rows)
                     held = len(self._missing)
                     await self._export_docs(rows, cs=cs, ce=ce, rep=rep, watermark_us=ce)
-                    if len(self._missing) > held:  # an event of this hour waits for its payload
-                        log.error("archive_export_held", bucket=b, events=len(self._missing) - held)
+                    if len(self._missing) > held:  # an event waits for its payload: stop here
                         break
                     for s in self.sinks:
                         w = self._wm[s.name]
@@ -207,14 +209,30 @@ class Exporter:
                 done, skipped = s.compact(closed_before)
                 rep.compacted_hours += done
                 rep.compaction_skipped += skipped
+            if self._missing:
+                await self._hold_watermarks(rep)
             if not rep.feed_expired:
-                await self._export_seals(start, cutoff, rep)
+                await self._export_seals(start, cutoff, now, rep)
         rep.watermarks = dict(self._wm)
         after = [w for w in self._wm.values() if w is not None]
         rep.watermark_after = min(after) if len(after) == len(self._wm) else None
         rep.payload_missing = len(self._missing)
         log.info("archive_export_pass", **{k: v for k, v in rep.to_dict().items() if k != "reconcile"})
         return rep
+
+    async def _hold_watermarks(self, rep: ExportReport) -> None:
+        """Keep every watermark before the earliest window that reached a document holding an
+        event back for its payload, whichever step met it, so each pass reads that document's
+        feed rows, and so the document, again until the event is exported. This is the one move
+        back a watermark makes; re-reading is a no-op for the rest. (The held event itself can
+        be older than the feed: a document's whole history is exported when it is touched.)"""
+        hold = min(self._missing.values()) - 1
+        for s in self.sinks:
+            w = self._wm[s.name]
+            if w is None or w > hold:
+                await self.feed.put_cursor(watermark_cursor(s.name), str(hold))
+                self._wm[s.name] = hold
+        log.error("archive_export_held", watermark_us=hold, events=len(self._missing))
 
     async def _read_window(self, bucket: str, cs: int, ce: int) -> list:
         rows = []
@@ -240,6 +258,7 @@ class Exporter:
         Iceberg snapshot), or None for a repair that moves no watermark.
         Returns how many events at least one sink took."""
         by_key = {(r.doc_id, r.seq): r for r in feed_rows}
+        held_before = len(self._missing)
         docs = sorted(only if only is not None else {r.doc_id for r in feed_rows})
         if not docs:
             return 0
@@ -276,7 +295,8 @@ class Exporter:
                 if row["payload"] is None and ev.payload_ref:
                     # never a row without its content: hold it, and the rest of this document,
                     # for a later pass (verify would fail a null payload for good)
-                    self._missing.add((doc_id, ev.seq))
+                    key = (doc_id, ev.seq)
+                    self._missing[key] = min(cs, self._missing.get(key, cs))
                     log.error("archive_export_payload_missing", doc_id=doc_id, seq=ev.seq)
                     break
                 for name in lacking:
@@ -292,8 +312,11 @@ class Exporter:
             }
             if not by_bucket:
                 continue
-            marks = [w for w in (self._wm.get(s.name), watermark_us) if w is not None]
-            wm = max(marks) if marks else 0  # a repair into a sink with no watermark yet
+            # a chunk that held an event back is not complete: its snapshot keeps the last
+            # completed watermark
+            done_to = watermark_us if len(self._missing) == held_before else None
+            marks = [w for w in (self._wm.get(s.name), done_to) if w is not None]
+            wm = max(marks) if marks else 0  # nothing completed yet for this sink
             rep.writes[s.name] += s.write_events(by_bucket, watermark_us=wm)
         rep.events_written += written
         return written
@@ -375,15 +398,24 @@ class Exporter:
                     log.error("archive_reconcile_mismatch", sink=s.name, bucket=b, unexplained=unexplained)
 
     # ---- seals -------------------------------------------------------------------------
-    async def _export_seals(self, start: int, cutoff: int, rep: ExportReport) -> None:
+    async def _export_seals(self, start: int, cutoff: int, now: int, rep: ExportReport) -> None:
         if start > cutoff:
             return
-        # late seals land up to the sealer's late window after their hour: re-check a day back
-        first = day_before(day_of(bucket_of_us(start - RECONCILE_LOOKBACK_US)))
+        # late seals land up to the sealer's late window after their hour: re-check a day back.
+        # Hours the feed no longer holds whole are left out: their events cannot be checked.
+        retained = now - FEED_TTL_US + HOUR_US
+        first = day_before(day_of(bucket_of_us(max(start - RECONCILE_LOOKBACK_US, retained))))
         for day in days_between(first, day_of(bucket_of_us(cutoff))):
-            seals = [s for s in await self.feed.seals_for_day(day) if bucket_end_us(s.bucket) - 1 <= cutoff]
+            seals = [
+                s
+                for s in await self.feed.seals_for_day(day)
+                if bucket_end_us(s.bucket) - 1 <= cutoff and bucket_start_us(s.bucket) >= retained
+            ]
             if not seals:
                 continue
+            sealed: dict[tuple[str, int], int] = {}  # events the seals of each shard-hour count
+            for x in seals:
+                sealed[(x.bucket, x.shard)] = sealed.get((x.bucket, x.shard), 0) + x.event_count
             changed = False
             for sink in self.sinks:
                 have = sink.seal_hashes(day)
@@ -392,7 +424,8 @@ class Exporter:
                     continue
                 # a seal goes out only with every event of its shard-hour, so a seals snapshot
                 # never holds a seal for events its paired events snapshot lacks
-                covered = await self._cover(sink, {(x.bucket, x.shard) for x in new}, rep)
+                keys = {(x.bucket, x.shard) for x in new}
+                covered = await self._cover(sink, {k: sealed[k] for k in keys}, rep)
                 ready = [x for x in new if (x.bucket, x.shard) in covered]
                 if len(ready) < len(new):
                     rep.seals_withheld += len(new) - len(ready)
@@ -403,16 +436,23 @@ class Exporter:
                     changed |= sink.write_seals(day, ready)
             rep.seal_days += changed
 
-    async def _cover(self, sink: Sink, keys: set[tuple[str, int]], rep: ExportReport) -> set[tuple[str, int]]:
-        """The (hour, feed shard) pairs whose feed rows the sink holds every event of, after
-        exporting any it lacks (a row that became visible after its hour was reconciled, or an
-        hour before a first run's window)."""
+    async def _cover(
+        self, sink: Sink, sealed: dict[tuple[str, int], int], rep: ExportReport
+    ) -> set[tuple[str, int]]:
+        """The (hour, feed shard) pairs whose seals the sink can carry: the feed still holds at
+        least as many rows as the seals count (fewer means rows are gone, and an empty read
+        proves nothing), and the sink holds every one of them, after exporting any it lacks (a
+        row that became visible after its hour was reconciled, or an hour before a first run's
+        window)."""
         out: set[tuple[str, int]] = set()
-        for bucket in sorted({b for b, _ in keys}):
+        for bucket in sorted({b for b, _ in sealed}):
             lo, hi = bucket_start_us(bucket), bucket_end_us(bucket) - 1
             have = sink.hour_ids(bucket)
-            for shard in sorted(s for b, s in keys if b == bucket):
+            for shard in sorted(s for b, s in sealed if b == bucket):
                 rows = await self.feed.read_feed(bucket, shard, from_us=lo, to_us=hi)
+                if len(rows) < sealed[(bucket, shard)]:
+                    log.error("archive_export_seal_rows_gone", bucket=bucket, shard=shard)
+                    continue
                 lacking = {r.doc_id for r in rows if str(r.event_id) not in have}
                 if lacking:
                     await self._export_docs(rows, cs=lo, ce=hi, rep=rep, watermark_us=None, only=lacking)

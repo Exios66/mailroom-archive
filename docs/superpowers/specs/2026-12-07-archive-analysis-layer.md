@@ -49,8 +49,8 @@ tables already in the schema, so no migration is needed.
 time at or before it has been read for that output at least once. A pass reads from the
 oldest watermark `− 5 min` (re-scan: timeuuids minted slightly before a slow write become
 visible late) to `now − 2 min` (settle: writes still in flight are left for the next pass),
-one ingest hour at a time, and after each hour moves every output's watermark up to it, never
-back. An output with no watermark (turned on later, or restored empty) starts where a first
+one ingest hour at a time, and after each hour moves every output's watermark up to it. The
+one move back: no watermark stays past an event held back for its payload (below). An output with no watermark (turned on later, or restored empty) starts where a first
 run does, so it replays everything the feed still holds. A crash between a write and the
 cursor update re-reads that hour, and dedupe makes the re-read a no-op.
 
@@ -72,8 +72,10 @@ The head is read before the rows: both are written in one single-partition batch
 past the last row (or a head above 0 over no rows at all) means rows are missing, and
 `head_ahead` fails the pass. An event whose spilled payload the blob store cannot supply is
 never written without it: it and the later events of its document are held back
-(`payload_missing` fails the pass), and the walk stops before the watermarks pass its hour,
-so the pass after the blob is restored exports them.
+(`payload_missing` fails the pass), the walk stops, and every watermark is kept before the
+window that brought its document in, so each pass reads that document again and the pass after the blob is
+restored exports them. A snapshot written in a chunk that held an event back records the last
+completed watermark, not the chunk's end.
 
 **Reconciliation.** Every pass compares, for each whole closed hour in the window and the six
 hours before it, the feed's event ids per hour with each output's. Feed rows an output lacks
@@ -155,8 +157,10 @@ complete warehouse, and the manifest's SHA-256 per file makes the copy verifiabl
   goes to an output only once that output holds every event the feed shows for the seal's
   shard-hour: the exporter reads that shard-hour from the feed, writes any event the output
   lacks first (a row that landed after its hour was reconciled, or an hour before a first
-  run's window), and holds the seal back if it still cannot (`seals_withheld` fails the
-  pass). So the seals snapshot paired with an events snapshot (the one current until the
+  run's window), and holds the seal back if it still cannot, or if the feed holds fewer rows
+  for that shard-hour than its seals count (`seals_withheld` fails the pass). Seals of hours
+  the feed no longer holds whole (past its 14 days) are not exported: nothing can show their
+  events are all there. So the seals snapshot paired with an events snapshot (the one current until the
   events table next moved) never covers events that snapshot lacks. A seal once exported is
   never dropped or changed, in either output.
 - Compaction is one copy-on-write `overwrite` of a closed hour. Nothing writes delete files,

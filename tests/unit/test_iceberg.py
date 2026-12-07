@@ -264,3 +264,28 @@ async def test_older_events_filled_into_a_new_sink_keep_their_feed_values(world)
         "SELECT seq, feed_backfilled FROM events WHERE doc_id = 'doc-0' ORDER BY seq"
     ).fetchall()
     assert rows == [(s, False) for s in range(1, 8)] and rep.backfilled == 0
+
+
+async def test_a_snapshot_never_claims_a_watermark_past_a_held_event(tmp_path):
+    """Regression (PR 5 review): a chunk that held one document back for its payload still
+    recorded the chunk's end as the snapshot's watermark."""
+    from analysis_data import doc_events
+
+    from mailroom_archive.writer.pool import ShardPool
+
+    store, blobs = FakeStore(), FakeBlobs()
+    pool = ShardPool(store, None, shards=2, retry_delays=(0, 0, 0), blobs=blobs)
+    await pool.start()
+    big = doc_events("big", 0)[0].model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
+    await pool.submit_batch([big])
+    await pool.submit_batch(doc_events("small", 1)[:1])
+    await pool.stop()
+    blobs.data.clear()
+    t = now_us()
+    held_at = min(event_id_us(r.event_id) for r in store.feed_rows if r.doc_id == "big")
+    rep = await run(store, FakeFeed(store), tmp_path, t + 10 * MIN, fmt="iceberg", blobs=blobs)(
+        since_us=t - HOUR_US
+    )
+    assert rep.payload_missing == 1 and count(tmp_path, "iceberg") == 1  # the other document
+    events, _ = open_tables(tmp_path, create=False)
+    assert int(events.current_snapshot().summary.additional_properties[WATERMARK_PROP]) < held_at

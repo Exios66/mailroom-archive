@@ -232,6 +232,82 @@ def test_seal_cover_search_finds_the_one_backfilled_event_that_was_sealed():
     assert not all(c.ok for c in checks) and not undecided
 
 
+async def _big_payload_doc(store, blobs, *also):
+    """A document whose first event spills its payload to the blob store, and `also` documents
+    written beside it; returns the blob store's contents, for a test to take away and restore."""
+    from analysis_data import doc_events
+
+    from mailroom_archive.writer.pool import ShardPool
+
+    pool = ShardPool(store, None, shards=2, retry_delays=(0, 0, 0), blobs=blobs)
+    await pool.start()
+    big, small = doc_events("big", 0)[:2]
+    big = big.model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
+    await pool.submit_batch([big, small])
+    for i, d in enumerate(also):
+        await pool.submit_batch(doc_events(d, i + 1)[:1])
+    await pool.stop()
+    return dict(blobs.data)
+
+
+async def test_a_first_run_held_by_a_missing_payload_keeps_its_place(tmp_path):
+    """Regression (PR 5 review): a first run held at its first hour saved no watermark, so the
+    next first run started later, walked past the held document, and once reconciliation's
+    lookback had moved on, the event was never exported."""
+    store, blobs = FakeStore(), FakeBlobs()
+    kept = await _big_payload_doc(store, blobs)
+    blobs.data.clear()
+    t = now_us()
+    feed = FakeFeed(store)
+    first = t + FEED_TTL_US - HOUR_US - MIN  # a first run starts a minute before the events
+    for at in (first, first + 5 * MIN):  # the blob is still missing
+        rep = await exporter(store, feed, tmp_path, at, blobs).run_pass()
+        assert rep.payload_missing == 1 and int(feed.cursors.get(WM, "0")) < t
+    blobs.data.update(kept)
+    rep = await exporter(store, feed, tmp_path, first + 10 * MIN, blobs).run_pass()
+    assert rep.payload_missing == 0 and rep.events_written == 2
+    v = verify_warehouse(tmp_path)
+    assert v.events == 2 and "payloads_present" not in failed(v), failed(v)
+
+
+async def test_seals_of_hours_the_feed_no_longer_holds_are_left_out(world):
+    """Regression (PR 5 review): a replay read the seals of the day before its window; for an
+    hour past the feed's TTL the empty feed read counted as covered, and the seal went out
+    without its events."""
+    store, feed, blobs, root, t = world
+    at = t + 10 * MIN
+    gone = bucket_of_us(at - FEED_TTL_US - 2 * HOUR_US)
+    old = make_seal(bucket=gone, shard=0, seal_no=0, leaves=[_leaf(1)], prev_seal=b"", sealed_at_ms=1)
+    feed.seals[(gone, 0, 0)] = old
+    rep = await exporter(store, feed, root, at, blobs).run_pass()  # a first run: the full replay
+    v = verify_warehouse(root)
+    assert v.ok and v.seals == 0, failed(v)
+    assert rep.ok and rep.seals_withheld == 0
+
+
+async def test_a_seal_whose_feed_rows_are_gone_is_withheld(world):
+    """Regression (PR 5 review): coverage looked only at the rows the feed still returned, so
+    a shard-hour that had lost rows counted as covered."""
+    store, feed, blobs, root, t = world
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    gone = [r for r in store.feed_rows if r.doc_id == "doc-5"]
+    feed.dropped.update(r.event_id for r in gone)
+    rep = await exporter(store, feed, root, at, blobs).run_pass(since_us=t - HOUR_US)
+    v = verify_warehouse(root)
+    assert v.ok and v.seals == len(feed.seals) - 1, failed(v)
+    assert rep.seals_withheld == 1 and not rep.ok
+
+
+def _leaf(i):
+    import uuid
+
+    from mailroom_archive.core.hashing import sha256
+    from mailroom_archive.seal.model import Leaf
+
+    return Leaf(uuid.uuid1(), sha256(str(i).encode()))
+
+
 async def test_altered_feed_row_is_flagged_and_timeline_wins(world):
     store, feed, blobs, root, t = world
     victim = store.feed_rows[2]
@@ -264,17 +340,7 @@ async def test_an_event_whose_payload_is_missing_waits_for_it(tmp_path):
     """Regression (PR 5 review): the row was exported with a null payload, the watermark moved
     on, and a pass after the blob came back skipped the event as already exported."""
     store, blobs = FakeStore(), FakeBlobs()
-    from analysis_data import doc_events
-
-    from mailroom_archive.writer.pool import ShardPool
-
-    pool = ShardPool(store, None, shards=2, retry_delays=(0, 0, 0), blobs=blobs)
-    await pool.start()
-    big, small = doc_events("big", 0)[:2]
-    big = big.model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
-    await pool.submit_batch([big, small])
-    await pool.stop()
-    kept = dict(blobs.data)
+    kept = await _big_payload_doc(store, blobs)
     blobs.data.clear()  # the blob is gone by export time
     t = now_us()
     feed = FakeFeed(store)
