@@ -15,7 +15,7 @@ from mailroom_archive.export.exporter import Exporter
 from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.seal.model import Leaf, make_seal
 from mailroom_archive.seal.sealer import Sealer, head_cursor
-from mailroom_archive.store.feed import FeedStore, max_timeuuid, min_timeuuid
+from mailroom_archive.store.feed import FeedStore, SealExists, max_timeuuid, min_timeuuid
 from mailroom_archive.store.schema import apply_schema
 from mailroom_archive.store.timeline import TimelineStore
 from mailroom_archive.verify import verify_bucket
@@ -69,6 +69,35 @@ async def test_seal_and_chain_head_round_trip(ks_session, own_ks):
     assert await feed.seals_for_bucket("2026010100") == [s0, s1]  # every field, the hash included
     assert await feed.seals_for_day(20260101) == [s0, s1]
     assert (await feed.get_cursor(head_cursor(5))).endswith(s1.seal_hash.hex())
+
+
+async def test_a_stored_seal_is_never_replaced(ks_session, own_ks):
+    """The seal insert is a lightweight transaction: a second writer of the key is refused."""
+    feed = FeedStore(ks_session, own_ks)
+    first = make_seal(bucket="2026010101", shard=1, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=1)
+    other = make_seal(
+        bucket="2026010101", shard=1, seal_no=0, leaves=[], prev_seal=b"\x02" * 32, sealed_at_ms=2
+    )
+    await feed.write_seal(first, head_cursor=head_cursor(1))
+    with pytest.raises(SealExists):
+        await feed.write_seal(other, head_cursor=head_cursor(1))
+    assert await feed.seals_for_bucket("2026010101") == [first]
+    assert (await feed.get_cursor(head_cursor(1))).endswith(first.seal_hash.hex())
+
+
+async def test_the_sealer_lease_admits_one_owner(ks_session, own_ks):
+    feed = FeedStore(ks_session, own_ks)
+    assert await feed.acquire_lease("it.lease", "a", 60)
+    assert not await feed.acquire_lease("it.lease", "b", 60)
+    assert await feed.renew_lease("it.lease", "a", 60)
+    assert not await feed.renew_lease("it.lease", "b", 60)
+    await feed.release_lease("it.lease", "b")  # not b's to drop
+    assert not await feed.acquire_lease("it.lease", "b", 60)
+    await feed.release_lease("it.lease", "a")
+    assert await feed.acquire_lease("it.lease", "b", 60)
+    ttl = ks_session.execute(f"SELECT TTL(position) AS t FROM {own_ks}.cursors WHERE name = 'it.lease'").one()
+    assert 0 < ttl["t"] <= 60  # it lapses if its holder dies
+    await feed.release_lease("it.lease", "b")
 
 
 async def test_write_seal_export_and_verify_end_to_end(ks_session, own_ks, tmp_path, monkeypatch):
