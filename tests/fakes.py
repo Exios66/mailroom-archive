@@ -129,3 +129,47 @@ class FakeBlobs:
 
     def exists(self, sha256: bytes) -> bool:
         return sha256 in self.data
+
+
+class FakeMigrationStore:
+    """In-memory MigrationStore: records statements, versions and the lock holder."""
+
+    def __init__(self):
+        self.booted = False
+        self.rows: dict = {}
+        self.executed: list[str] = []
+        self.lock: str | None = None
+        self.fail_on: str | None = None  # substring of a statement that raises
+        self.lose_lock_after = None  # renewals that succeed before the lock is lost
+
+    def bootstrap(self, statements):
+        self.booted = True
+
+    def applied(self):
+        return dict(self.rows) if self.booted else {}
+
+    def acquire_lock(self, owner, ttl_s):
+        if self.lock is not None:
+            return self.lock
+        self.lock = owner
+        return None
+
+    def renew_lock(self, owner, ttl_s):
+        if self.lose_lock_after is not None:
+            if self.lose_lock_after == 0:
+                self.lock = "someone-else"
+            self.lose_lock_after -= 1
+        return self.lock == owner
+
+    def release_lock(self, owner):
+        if self.lock == owner:
+            self.lock = None
+
+    def execute(self, statement):
+        if self.fail_on and self.fail_on in statement:
+            raise RuntimeError(f"injected failure on {self.fail_on}")
+        self.executed.append(statement)
+
+    def record(self, row):
+        assert row.version not in self.rows
+        self.rows[row.version] = row

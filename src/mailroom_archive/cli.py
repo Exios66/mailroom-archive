@@ -35,24 +35,81 @@ def _json_logs() -> None:
     )
 
 
-@schema_app.command("apply")
+def _profile(profile: str) -> str:
+    if profile not in ("single", "small", "full"):
+        raise typer.BadParameter("profile must be single, small or full")
+    return profile
+
+
+def _schema_session():
+    from .store.session import connect
+
+    s = Settings()
+    return s, connect(s.cassandra_hosts, username=s.cassandra_username, password=s.cassandra_password)
+
+
+@schema_app.command("migrate")
+def schema_migrate(
+    profile: str = typer.Option("small", help="single | small | full (sets RF and compaction)"),
+    keyspace: str | None = typer.Option(None, help="defaults to MAILROOM_ARCHIVE_KEYSPACE"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="list pending migrations; change nothing"),
+) -> None:
+    """Create the keyspace if needed and apply every pending migration, in order."""
+    from .store.migrations import MigrationError, migrate
+    from .store.schema import CassandraMigrationStore
+
+    _profile(profile)
+    s, session = _schema_session()
+    ks = keyspace or s.keyspace
+    try:
+        result = migrate(CassandraMigrationStore(session, ks), ks, profile, dry_run=dry_run)  # type: ignore[arg-type]
+    except MigrationError as e:
+        typer.echo(f"{ks}: {e}", err=True)
+        raise typer.Exit(1) from e
+    finally:
+        session.cluster.shutdown()
+    verb = "would apply" if dry_run else "applied"
+    names = ", ".join(m.label for m in result.applied) or "nothing"
+    typer.echo(f"{ks}: {verb} {names} ({result.already} already applied)")
+
+
+@schema_app.command("apply", hidden=True)
 def schema_apply(
     profile: str = typer.Option("small", help="single | small | full"),
     keyspace: str | None = typer.Option(None, help="defaults to MAILROOM_ARCHIVE_KEYSPACE"),
 ) -> None:
-    """Create the keyspace and every table (idempotent)."""
-    from .store.schema import apply_schema
-    from .store.session import connect
+    """Old name of `schema migrate`."""
+    schema_migrate(profile=profile, keyspace=keyspace, dry_run=False)
 
-    if profile not in ("single", "small", "full"):
-        raise typer.BadParameter("profile must be single, small or full")
-    s = Settings()
-    session = connect(s.cassandra_hosts, username=s.cassandra_username, password=s.cassandra_password)
+
+@schema_app.command("status")
+def schema_status(
+    keyspace: str | None = typer.Option(None, help="defaults to MAILROOM_ARCHIVE_KEYSPACE"),
+) -> None:
+    """List each migration as applied or pending; exits 1 when any is pending or does not match."""
+    from .store.migrations import MigrationError, load, plan
+    from .store.schema import CassandraMigrationStore
+
+    s, session = _schema_session()
+    ks = keyspace or s.keyspace
     try:
-        tables = apply_schema(session, keyspace or s.keyspace, profile)  # type: ignore[arg-type]
+        migrations = load()
+        applied = CassandraMigrationStore(session, ks).applied()  # one read: the listing and exit agree
+        p = plan(migrations, applied)
+    except MigrationError as e:
+        typer.echo(f"{ks}: {e}", err=True)
+        raise typer.Exit(1) from e
     finally:
         session.cluster.shutdown()
-    typer.echo(f"{keyspace or s.keyspace}: {len(tables)} tables")
+    drifted = {m.version for m, _ in p.drifted}
+    for m in migrations:
+        a = applied.get(m.version)
+        state = "changed" if m.version in drifted else "applied" if a else "pending"
+        when = f" {a.applied_at:%Y-%m-%d %H:%M}Z" if a and a.applied_at else ""
+        typer.echo(f"{m.label:<40} {state}{when}")
+    for e in p.errors:
+        typer.echo(e, err=True)
+    raise typer.Exit(1 if p.pending or p.out_of_order or p.errors else 0)
 
 
 @app.command()

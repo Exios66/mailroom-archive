@@ -27,6 +27,7 @@ _DRIVER_OUTAGES = (
     OperationTimedOut,
     ConnectionException,
 )
+DRIVER_OUTAGES = _DRIVER_OUTAGES  # for callers outside the store that degrade instead of failing
 
 
 class StoreUnavailable(Exception):

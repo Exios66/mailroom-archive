@@ -1,5 +1,5 @@
 -- Dojo runs: sealed mailroom_record runs the dojo run follower verified and copied in.
--- Self-contained, so it can become a numbered migration as is. The follower is off unless
+-- Additive: three new tables, nothing existing changes. The follower is off unless
 -- MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED is true; with it off these tables stay empty.
 
 -- One row per run the follower has seen: its header, the seal it imported, and its state.

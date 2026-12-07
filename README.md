@@ -14,7 +14,7 @@ Current work: [SQL follower and outcome-retention plan](docs/superpowers/plans/2
 
 ```bash
 docker compose -p mailroom-archive -f ops/compose.yml --profile single up -d --wait
-uv run mailroom-archive schema apply --profile single
+uv run mailroom-archive schema migrate --profile single
 MAILROOM_ARCHIVE_TOKEN=change-me MAILROOM_ARCHIVE_READ_TOKEN=change-me-too uv run mailroom-archive serve
 ```
 
@@ -28,5 +28,6 @@ curl -s localhost:8544/v1/verify/doc/doc-1 -H 'authorization: Bearer change-me-t
 ```
 
 Profiles, settings, the trust-zone requirements and the test suites are in
-[docs/running.md](docs/running.md). It can also hold verified copies of Mailroom Dojo runs,
-behind a toggle that is off by default ([Dojo runs](docs/running.md#dojo-runs)).
+[docs/running.md](docs/running.md). Schema changes are numbered migrations: [schema/README.md](schema/README.md).
+The archive can also hold verified copies of Mailroom Dojo runs, behind a toggle that is off by
+default ([Dojo runs](docs/running.md#dojo-runs)).

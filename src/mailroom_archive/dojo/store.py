@@ -1,4 +1,4 @@
-"""The dojo run tables (schema/90_dojo_runs.cql): runs, their documents and event chains.
+"""The dojo run tables (migration 0003_dojo_runs): runs, their documents and event chains.
 
 Nothing here imports ``mailroom_record``: the tables hold plain values the follower maps
 from the record, so the archive's core works without the ``dojo`` extra installed.

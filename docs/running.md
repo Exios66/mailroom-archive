@@ -12,8 +12,12 @@
 
 ```bash
 ARCHIVE_ENV=small ARCHIVE_MEM=1200m docker compose -p mailroom-archive -f ops/compose.yml --profile small up -d --wait
-uv run mailroom-archive schema apply --profile small
+uv run mailroom-archive schema migrate --profile small
 ```
+
+The schema is a set of numbered migrations recorded in the keyspace (`schema status` lists
+them; `serve` refuses a keyspace that lacks one). How they run and how to add one:
+[schema/README.md](../schema/README.md).
 
 Nodes join one at a time (Cassandra refuses concurrent bootstraps), so `small` and `full`
 take a couple of minutes to become healthy. Stop and remove everything, data included, with
@@ -117,6 +121,7 @@ The archive can hold copies of the Mailroom Dojo's runs: the append-only, hash-c
 Turn it on with `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED=true` and point
 `MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` at a record store. While it is off, `dojo sync` and
 `dojo follow` exit 0 without connecting to anything, and the `dojo_*` tables stay empty.
+The tables come from migration `0003_dojo_runs`, which `schema migrate` applies either way.
 
 ```bash
 uv run mailroom-archive dojo sync              # one pass; exit 1 if a run is refused or mismatched
