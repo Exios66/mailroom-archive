@@ -30,7 +30,8 @@ from typing import Literal, Protocol
 
 import structlog
 
-SCHEMA_DIR = Path(__file__).resolve().parents[3] / "schema"
+_REPO_SCHEMA = Path(__file__).resolve().parents[3] / "schema"  # source checkout, editable install
+_PACKAGED_SCHEMA = Path(__file__).resolve().parents[1] / "schema"  # wheel (pyproject force-include)
 TIMELINE_COMPACTION = "{'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'L4'}"
 LOCK_TTL_S = 900
 
@@ -45,6 +46,11 @@ _STRING = re.compile(r"'(?:[^']|'')*'")
 
 class MigrationError(Exception):
     """The migrations on disk, or their state in the keyspace, are not safe to apply."""
+
+
+def default_schema_dir() -> Path:
+    """The schema shipped with this code: the wheel's copy when installed, else the checkout's."""
+    return _PACKAGED_SCHEMA if _PACKAGED_SCHEMA.is_dir() else _REPO_SCHEMA
 
 
 @dataclass(frozen=True)
@@ -126,9 +132,9 @@ class MigrationStore(Protocol):
 # --- loading, rendering, linting ------------------------------------------------------------
 
 
-def load(schema_dir: Path = SCHEMA_DIR) -> list[Migration]:
+def load(schema_dir: Path | None = None) -> list[Migration]:
     """Every migration under schema_dir/migrations, by version; refuses bad names, duplicates, gaps."""
-    root = schema_dir / "migrations"
+    root = (schema_dir or default_schema_dir()) / "migrations"
     found: dict[int, Migration] = {}
     for entry in sorted(root.iterdir()):
         if entry.name.startswith(".") or entry.name == "README.md":
@@ -150,8 +156,48 @@ def load(schema_dir: Path = SCHEMA_DIR) -> list[Migration]:
     return [found[v] for v in versions]
 
 
+def split_statements(text: str) -> list[str]:
+    """Split CQL on `;` and drop `--`, `//` and `/* */` comments, leaving '...' and $$...$$ literals
+    (where those characters are data) untouched."""
+    out: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        c, two = text[i], text[i : i + 2]
+        if two in ("--", "//"):
+            i = text.find("\n", i)
+            i = n if i < 0 else i
+        elif two == "/*":
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise MigrationError("unterminated /* comment")
+            i = end + 2
+        elif c == ";":
+            out.append("".join(buf))
+            buf = []
+            i += 1
+        elif c == "'" or two == "$$":
+            close = "'" if c == "'" else "$$"
+            j = i + len(close)
+            while True:
+                j = text.find(close, j)
+                if j < 0:
+                    raise MigrationError(f"unterminated string starting {text[i : i + 30]!r}")
+                if close == "'" and text[j + 1 : j + 2] == "'":  # '' is an escaped quote
+                    j += 2
+                    continue
+                break
+            buf.append(text[i : j + len(close)])
+            i = j + len(close)
+        else:
+            buf.append(c)
+            i += 1
+    out.append("".join(buf))
+    return [stmt.strip() for stmt in out if stmt.strip()]
+
+
 def render_text(text: str, keyspace: str, profile: Profile) -> list[str]:
-    """Strip `--` comments, fill placeholders, split into statements."""
+    """Fill placeholders, drop comments, split into statements."""
     if not _KS.match(keyspace):
         raise ValueError(f"bad keyspace name: {keyspace!r}")
     if profile not in ("single", "small", "full"):
@@ -161,10 +207,9 @@ def render_text(text: str, keyspace: str, profile: Profile) -> list[str]:
         "{rf}": "1" if profile == "single" else "3",
         "{timeline_compaction}": TIMELINE_COMPACTION,
     }
-    text = re.sub(r"--[^\n]*", "", text)
     for key, val in values.items():
         text = text.replace(key, val)
-    return [s.strip() for s in text.split(";") if s.strip()]
+    return split_statements(text)
 
 
 def render_files(files: Iterable[Path], keyspace: str, profile: Profile) -> list[str]:
@@ -188,13 +233,32 @@ def lint(statement: str) -> str | None:
     return None
 
 
+_OBJECT = r"(TABLE|TYPE|INDEX|MATERIALIZED VIEW|FUNCTION|AGGREGATE)"
+
+
+def _dropped_and_created(statements: list[str]) -> set[tuple[str, str]]:
+    """Objects one migration both drops and creates: a retry after a later failure would drop the
+    recreated object again, with whatever was written to it in between."""
+    seen: dict[str, set[tuple[str, str]]] = {"DROP": set(), "CREATE": set()}
+    for stmt in statements:
+        s = " ".join(_STRING.sub("''", stmt).upper().split())
+        m = re.match(rf"(DROP|CREATE(?: OR REPLACE)?) {_OBJECT} (?:IF (?:NOT )?EXISTS )?([\w.\"]+)", s)
+        if m:
+            seen[m.group(1).split()[0]].add((m.group(2).lower(), m.group(3).split(".")[-1].lower()))
+    return seen["DROP"] & seen["CREATE"]
+
+
 def check_lint(migrations: Iterable[Migration]) -> None:
-    problems = [
-        f"{m.label}: {why}: {stmt.splitlines()[0][:80]}"
-        for m in migrations
-        for stmt in render_files(m.files, "lint_ks", "single")
-        if (why := lint(stmt))
-    ]
+    problems = []
+    for m in migrations:
+        statements = render_files(m.files, "lint_ks", "single")
+        problems += [
+            f"{m.label}: {why}: {stmt.splitlines()[0][:80]}" for stmt in statements if (why := lint(stmt))
+        ]
+        problems += [
+            f"{m.label}: drops and recreates {kind} {name}; drop and create in separate migrations"
+            for kind, name in sorted(_dropped_and_created(statements))
+        ]
     if problems:
         raise MigrationError("migrations are not re-runnable:\n  " + "\n  ".join(problems))
 
@@ -216,8 +280,9 @@ def plan(migrations: list[Migration], applied: dict[int, Applied]) -> Plan:
     return p
 
 
-def bootstrap_statements(keyspace: str, profile: Profile, schema_dir: Path = SCHEMA_DIR) -> list[str]:
-    return render_files([schema_dir / "keyspace.cql", schema_dir / "schema_version.cql"], keyspace, profile)
+def bootstrap_statements(keyspace: str, profile: Profile, schema_dir: Path | None = None) -> list[str]:
+    d = schema_dir or default_schema_dir()
+    return render_files([d / "keyspace.cql", d / "schema_version.cql"], keyspace, profile)
 
 
 def runner_id() -> str:
@@ -235,12 +300,13 @@ def migrate(
     keyspace: str,
     profile: Profile,
     *,
-    schema_dir: Path = SCHEMA_DIR,
+    schema_dir: Path | None = None,
     dry_run: bool = False,
     owner: str | None = None,
 ) -> Result:
     """Bring the keyspace to the newest migration. Raises MigrationError and applies nothing when
     any migration drifted, is unknown or out of order, or another runner holds the lock."""
+    schema_dir = schema_dir or default_schema_dir()
     migrations = load(schema_dir)
     check_lint(migrations)
     boot = bootstrap_statements(keyspace, profile, schema_dir)
@@ -261,9 +327,10 @@ def migrate(
             raise MigrationError("\n".join(p.errors))
         done: list[Migration] = []
         for m in p.pending:
-            if not store.renew_lock(owner, LOCK_TTL_S):
-                raise MigrationError(f"lost the migration lock before {m.label}; nothing recorded for it")
             for stmt in render_files(m.files, keyspace, profile):
+                # renewed before every statement: one DDL can take minutes to reach agreement
+                if not store.renew_lock(owner, LOCK_TTL_S):
+                    raise MigrationError(f"lost the migration lock during {m.label}; nothing recorded for it")
                 store.execute(stmt)
             store.record(
                 Applied(m.version, m.name, m.checksum, datetime.now(UTC).replace(microsecond=0), owner)
@@ -277,12 +344,12 @@ def migrate(
             log.warning("schema_lock_release_failed", error=str(e), ttl_s=LOCK_TTL_S)
 
 
-def status(store: MigrationStore, schema_dir: Path = SCHEMA_DIR) -> tuple[list[Migration], Plan]:
+def status(store: MigrationStore, schema_dir: Path | None = None) -> tuple[list[Migration], Plan]:
     migrations = load(schema_dir)
     return migrations, plan(migrations, store.applied())
 
 
-def require_current(store: MigrationStore, schema_dir: Path = SCHEMA_DIR) -> None:
+def require_current(store: MigrationStore, schema_dir: Path | None = None) -> None:
     """Refuse to serve against a keyspace that lacks, or changed, a migration this code relies on.
     A keyspace with migrations newer than this code is accepted: migrations only add, so the old
     code keeps working during a rolling upgrade."""

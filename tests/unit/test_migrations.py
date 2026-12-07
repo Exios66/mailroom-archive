@@ -12,8 +12,8 @@ from mailroom_archive.store.migrations import Applied, MigrationError, migrate, 
 
 def _schema(tmp_path: Path, files: dict[str, str]) -> Path:
     """A schema dir with the real bootstrap files and the given migrations (name -> CQL)."""
-    shutil.copy(mig.SCHEMA_DIR / "keyspace.cql", tmp_path / "keyspace.cql")
-    shutil.copy(mig.SCHEMA_DIR / "schema_version.cql", tmp_path / "schema_version.cql")
+    shutil.copy(mig._REPO_SCHEMA / "keyspace.cql", tmp_path / "keyspace.cql")
+    shutil.copy(mig._REPO_SCHEMA / "schema_version.cql", tmp_path / "schema_version.cql")
     for rel, text in files.items():
         p = tmp_path / "migrations" / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -184,7 +184,7 @@ def test_lost_lock_stops_before_the_next_migration(tmp_path):
     d = _schema(tmp_path, {"0001_a.cql": T1, "0002_b.cql": T2})
     store = FakeMigrationStore()
     store.lose_lock_after = 1
-    with pytest.raises(MigrationError, match="lost the migration lock before 0002_b"):
+    with pytest.raises(MigrationError, match="lost the migration lock during 0002_b"):
         migrate(store, "ks", "single", schema_dir=d)
     assert sorted(store.rows) == [1] and len(store.executed) == 1
 
@@ -208,3 +208,59 @@ def test_require_current_refuses_pending_or_drift_but_allows_newer(tmp_path):
     store.rows[1] = Applied(1, "a", "edited")
     with pytest.raises(MigrationError, match="source changed"):
         require_current(store, d)
+
+
+def test_render_keeps_comment_and_semicolon_markers_inside_strings():
+    """Regression (review): `--` and `;` inside a quoted literal are data, not syntax."""
+    text = (
+        "INSERT INTO {ks}.c (name, position) VALUES ('a--b; c', 'it''s -- fine'); -- trailing\n"
+        "/* block; comment */ UPDATE {ks}.c SET position = $$x;--y$$ WHERE name = 'n' // tail\n"
+    )
+    assert mig.render_text(text, "ks", "single") == [
+        "INSERT INTO ks.c (name, position) VALUES ('a--b; c', 'it''s -- fine')",
+        "UPDATE ks.c SET position = $$x;--y$$ WHERE name = 'n'",
+    ]
+
+
+def test_render_refuses_an_unterminated_string():
+    with pytest.raises(MigrationError, match="unterminated"):
+        mig.render_text("INSERT INTO {ks}.c (name) VALUES ('open);", "ks", "single")
+
+
+def test_lock_is_renewed_before_every_statement(tmp_path):
+    """Regression (review): one renewal per migration let a long baseline outlive the TTL."""
+    d = _schema(tmp_path, {"0001_base/10_a.cql": T1, "0001_base/20_b.cql": T3})
+    store = FakeMigrationStore()
+    store.lose_lock_after = 1  # the second statement's renewal fails
+    with pytest.raises(MigrationError, match="lost the migration lock during 0001_base"):
+        migrate(store, "ks", "single", schema_dir=d)
+    assert len(store.executed) == 1 and store.rows == {}
+
+
+def test_lint_refuses_drop_and_recreate_in_one_migration(tmp_path):
+    """Regression (review): a retry would drop rows written to the recreated table."""
+    d = _schema(
+        tmp_path,
+        {"0001_a.cql": T1, "0002_b.cql": "DROP TABLE IF EXISTS {ks}.a;\n" + T1.replace("k int", "k text")},
+    )
+    with pytest.raises(MigrationError, match="drops and recreates table a"):
+        migrate(FakeMigrationStore(), "ks", "single", schema_dir=d)
+
+
+def test_schema_dir_prefers_the_copy_packaged_in_the_wheel(tmp_path, monkeypatch):
+    """Regression (review): a wheel install has no repository `schema/` beside the package."""
+    packaged = tmp_path / "pkg" / "schema"
+    packaged.mkdir(parents=True)
+    monkeypatch.setattr(mig, "_PACKAGED_SCHEMA", packaged)
+    assert mig.default_schema_dir() == packaged
+    monkeypatch.setattr(mig, "_PACKAGED_SCHEMA", tmp_path / "absent")
+    assert mig.default_schema_dir() == mig._REPO_SCHEMA
+
+
+def test_wheel_config_packages_the_schema():
+    import tomllib
+
+    cfg = tomllib.loads((mig._REPO_SCHEMA.parent / "pyproject.toml").read_text())
+    force = cfg["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert force["schema"] == "mailroom_archive/schema"
+    assert mig._PACKAGED_SCHEMA.parent.name == "mailroom_archive"

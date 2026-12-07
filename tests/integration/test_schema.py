@@ -60,7 +60,9 @@ def test_migrate_twice_applies_nothing_the_second_time(ks_session, ks):
 def test_migrate_adopts_a_keyspace_built_before_versioning(ks_session, fresh_ks):
     """Keyspaces made by the old `schema apply` hold the baseline tables but no schema_version."""
     baseline = mig.load()[0]
-    for stmt in mig.render_files([mig.SCHEMA_DIR / "keyspace.cql", *baseline.files], fresh_ks, "single"):
+    for stmt in mig.render_files(
+        [mig.default_schema_dir() / "keyspace.cql", *baseline.files], fresh_ks, "single"
+    ):
         ks_session.execute(stmt, timeout=60)
     store = CassandraMigrationStore(ks_session, fresh_ks)
     assert store.applied() == {}

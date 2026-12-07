@@ -21,13 +21,16 @@ keyspace lacks a migration this code ships, or when an applied one was edited.
 | `migrations/NNNN_name.cql` | Migration `NNNN`: one file. |
 | `migrations/NNNN_name/*.cql` | Migration `NNNN`: a folder, its files applied in name order (`0001_baseline` keeps one file per table). |
 
-Placeholders in every file: `{ks}`, `{rf}`, `{timeline_compaction}`.
+Placeholders in every file: `{ks}`, `{rf}`, `{timeline_compaction}`. Comments (`--`, `//`,
+`/* */`) are dropped and statements split on `;`, except inside `'...'` and `$$...$$` literals.
+Wheels carry this folder as `mailroom_archive/schema`, so an installed package migrates the same
+schema it was built with.
 
 ## How a run works
 
 1. Create the keyspace and the bookkeeping tables (both re-runnable).
 2. Take the lock: a lightweight-transaction row in `schema_lock` with a 15-minute TTL, renewed before
-   each migration. A second runner stops with the holder's `host:pid`.
+   every statement. A second runner stops with the holder's `host:pid`.
 3. Read `schema_version` and plan. The run stops before changing anything when an applied
    migration's source changed (checksum mismatch), when the keyspace has a version this code does
    not know (it is newer than the checkout), or when a pending version is lower than the newest
@@ -39,7 +42,9 @@ Cassandra DDL is not transactional: a migration that fails halfway is left unrec
 from its first statement next time. That is why every DDL statement must be safe to run twice, and
 the runner refuses any that is not: `CREATE ... IF NOT EXISTS`, `DROP ... IF EXISTS`,
 `ALTER ... ADD IF NOT EXISTS`, `ALTER ... DROP IF EXISTS`, `ALTER ... RENAME IF EXISTS` (Cassandra 5.0
-or later). Data statements (backfills) must be idempotent too; Cassandra writes are upserts.
+or later). Data statements (backfills) must be idempotent too; Cassandra writes are upserts. A migration may
+not drop and recreate the same table, type or index: a retry would drop it again, with anything
+written to it since; put the drop and the create in separate migrations.
 
 ## Adding a migration
 

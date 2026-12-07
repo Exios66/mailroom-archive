@@ -81,29 +81,29 @@ def schema_status(
     keyspace: str | None = typer.Option(None, help="defaults to MAILROOM_ARCHIVE_KEYSPACE"),
 ) -> None:
     """List each migration as applied or pending; exits 1 when any is pending or does not match."""
-    from .store.migrations import MigrationError, status
+    from .store.migrations import MigrationError, load, plan
     from .store.schema import CassandraMigrationStore
 
     s, session = _schema_session()
     ks = keyspace or s.keyspace
     try:
-        store = CassandraMigrationStore(session, ks)
-        migrations, plan = status(store)
-        applied = store.applied()
+        migrations = load()
+        applied = CassandraMigrationStore(session, ks).applied()  # one read: the listing and exit agree
+        p = plan(migrations, applied)
     except MigrationError as e:
         typer.echo(f"{ks}: {e}", err=True)
         raise typer.Exit(1) from e
     finally:
         session.cluster.shutdown()
-    drifted = {m.version for m, _ in plan.drifted}
+    drifted = {m.version for m, _ in p.drifted}
     for m in migrations:
         a = applied.get(m.version)
         state = "changed" if m.version in drifted else "applied" if a else "pending"
         when = f" {a.applied_at:%Y-%m-%d %H:%M}Z" if a and a.applied_at else ""
         typer.echo(f"{m.label:<40} {state}{when}")
-    for e in plan.errors:
+    for e in p.errors:
         typer.echo(e, err=True)
-    raise typer.Exit(1 if plan.pending or plan.out_of_order or plan.errors else 0)
+    raise typer.Exit(1 if p.pending or p.out_of_order or p.errors else 0)
 
 
 @app.command()

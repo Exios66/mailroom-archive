@@ -8,7 +8,6 @@ from pathlib import Path
 from cassandra.cluster import Session
 
 from .migrations import (
-    SCHEMA_DIR,
     Applied,
     MigrationError,
     Profile,
@@ -95,7 +94,7 @@ class CassandraMigrationStore:
 
 
 def apply_schema(
-    session: Session, keyspace: str, profile: Profile, *, schema_dir: Path = SCHEMA_DIR
+    session: Session, keyspace: str, profile: Profile, *, schema_dir: Path | None = None
 ) -> list[str]:
     """Migrate the keyspace to the newest version; returns its table names."""
     store = CassandraMigrationStore(session, keyspace)
