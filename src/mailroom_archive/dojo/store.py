@@ -8,6 +8,7 @@ from the record, so the archive's core works without the ``dojo`` extra installe
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -229,8 +230,9 @@ class DojoRunStore:
             f"SELECT {cols} FROM {keyspace}.dojo_run_events_by_doc WHERE run_id = ? AND doc_id = ?"
         )
 
-        # Only the small columns a reindex needs: not the header and seal blobs.
-        self._all_runs = p(f"SELECT status, {', '.join(LOOKUP_COLUMNS)} FROM {keyspace}.dojo_runs")
+        # Only what a reindex needs: the lookup values and the seal (its document heads), not
+        # the header blob.
+        self._all_runs = p(f"SELECT status, seal, {', '.join(LOOKUP_COLUMNS)} FROM {keyspace}.dojo_runs")
         # The lookup rows hold only values fixed for a run, so these are plain upserts: a
         # repeated or late write rewrites the same values.
         self._put_by_doc = p(
@@ -330,7 +332,7 @@ class DojoRunStore:
         return [RunLookup(**r) for r in rows]
 
     async def imported_runs(self) -> list[RunRow]:
-        """Every run whose status is ``imported``, with only its status and lookup values set.
+        """Every run whose status is ``imported``, with only its status, seal and lookup values set.
         Reads the whole ``dojo_runs`` table: for ``dojo reindex``, not for a follower pass."""
         rows = await run(self.s, self._all_runs)
         return [RunRow(**r) for r in rows if r["status"] == "imported"]
@@ -344,19 +346,32 @@ async def with_status(store: DojoRunStore, found: list[RunLookup]) -> list[tuple
     return [(r, row.status if row is not None else None) for r, row in zip(found, rows, strict=True)]
 
 
+def sealed_documents(row: RunRow) -> list[str]:
+    """The documents the seal stored with an imported row commits. ``ValueError`` when the row
+    holds no readable seal."""
+    try:
+        heads = json.loads(row.seal or b"")["doc_heads"]
+    except (ValueError, KeyError, TypeError):
+        raise ValueError(f"{row.run_id}: no readable seal in the row") from None
+    if not isinstance(heads, dict):
+        raise ValueError(f"{row.run_id}: no readable seal in the row")
+    return list(heads)
+
+
 async def reindex(store: DojoRunStore) -> tuple[int, int, int]:
-    """Write the lookup rows of every imported run from what the archive holds (its row and
-    its ``dojo_run_docs``). For runs imported before migration 0004; safe to repeat. A row
-    with no run header (never written by the follower) is skipped, not fatal.
+    """Write the lookup rows of every imported run from what the archive holds. For runs
+    imported before migration 0004; safe to repeat. Each run's documents come from the seal
+    stored with its ``imported`` row, not from ``dojo_run_docs``, which a later import of the
+    run may be rewriting before its readback fails. A row with no run header or no readable
+    seal (never written by the follower) is skipped, not fatal.
     Returns ``(runs, documents, skipped)``."""
     runs = docs = skipped = 0
     for row in await store.imported_runs():
         try:
-            lookup = lookup_of(row)
+            lookup, doc_ids = lookup_of(row), sealed_documents(row)
         except ValueError:
             skipped += 1
             continue
-        doc_ids = [d.doc_id for d in await store.docs(row.run_id)]
         docs += await store.put_lookups(lookup, doc_ids)
         runs += 1
     return runs, docs, skipped

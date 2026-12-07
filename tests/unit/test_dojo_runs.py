@@ -417,10 +417,24 @@ async def test_reindex_fills_the_lookups_of_runs_imported_before_them(tmp_path):
     store.by_doc.clear()
     store.by_day.clear()
     store.runs["bare"] = RunRow(run_id="bare", status="imported")  # no header: not the follower's
-    assert await reindex(store) == (1, 2, 1)
+    store.runs["no-seal"] = replace(store.runs["r1"], run_id="no-seal", seal=None)
+    assert await reindex(store) == (1, 2, 2)
     assert set(store.by_doc) == {bytes.fromhex(DOC_A), bytes.fromhex(DOC_B)}
     assert run_ids(await store.runs_on_day(date(2026, 12, 1))) == ["r1"]
-    assert await reindex(store) == (1, 2, 1)  # repeatable
+    assert await reindex(store) == (1, 2, 2)  # repeatable
+
+
+async def test_reindex_takes_documents_from_the_imported_seal_not_the_document_rows(tmp_path):
+    """Regression (review of PR 6): a later import writes its document rows before its
+    readback, and may fail it. Reindex must not index a document only that import holds."""
+    store = FakeRunStore()
+    rec = sealed_run(tmp_path / "rec")
+    await follower(store, rec.root).sync_once()
+    store.docs_["r1"][DOC_C] = DocRow("r1", DOC_C, 0, b"\x0c" * 32, 1)  # a re-import in flight
+    store.by_doc.clear()
+    store.by_day.clear()
+    assert await reindex(store) == (1, 2, 0)
+    assert set(store.by_doc) == {bytes.fromhex(DOC_A), bytes.fromhex(DOC_B)}
 
 
 @pytest.mark.parametrize(

@@ -322,7 +322,8 @@ def dojo_runs(
     kind: str | None = typer.Option(None, "--kind", help="with --day: only runs of this kind"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """List the runs recorded for a document or a day, newest first, with each run's status.
+    """List the indexed runs of a document (newest first) or of a day (by kind, newest first
+    within each kind), with each run's current status.
 
     The follower records a run once its readback passes, just before it marks it imported, so
     the status is usually ``imported``; it shows ``importing`` or ``mismatch`` when that write
