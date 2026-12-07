@@ -45,3 +45,19 @@ def test_follow_refuses_an_interval_that_is_not_above_zero(monkeypatch, no_cassa
     monkeypatch.setenv("MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED", "true")
     result = CliRunner().invoke(cli.app, ["dojo", "follow", "--interval", interval])
     assert result.exit_code == 2 and "--interval" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "hint"),
+    [
+        ([], "--doc/--day"),
+        (["--doc", "a" * 64, "--day", "2026-12-01"], "--doc/--day"),
+        (["--doc", "A" * 64], "--doc"),
+        (["--doc", "_run"], "--doc"),
+        (["--day", "2026-13-01"], "--day"),
+        (["--doc", "a" * 64, "--kind", "full_pipeline"], "--kind"),
+    ],
+)
+def test_runs_refuses_a_bad_question_before_connecting(no_cassandra, args, hint):
+    result = CliRunner().invoke(cli.app, ["dojo", "runs", *args])
+    assert result.exit_code == 2 and hint in result.output

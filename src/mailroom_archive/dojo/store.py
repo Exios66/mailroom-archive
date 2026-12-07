@@ -1,4 +1,5 @@
-"""The dojo run tables (migration 0003_dojo_runs): runs, their documents and event chains.
+"""The dojo run tables: runs, their documents and event chains (migration 0003_dojo_runs),
+and the lookups by document and by day (migration 0004_dojo_run_lookups).
 
 Nothing here imports ``mailroom_record``: the tables hold plain values the follower maps
 from the record, so the archive's core works without the ``dojo`` extra installed.
@@ -6,8 +7,12 @@ from the record, so the archive's core works without the ``dojo`` extra installe
 
 from __future__ import annotations
 
+import asyncio
+import json
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, date, datetime
 from uuid import UUID
 
 from cassandra.cluster import Session
@@ -130,6 +135,60 @@ class EventRow:
     stored: bytes
 
 
+@dataclass(frozen=True)
+class RunLookup:
+    """A run as the lookup tables hold it: values from its header, fixed for the run."""
+
+    run_id: str
+    created_at: str
+    kind: str
+    origin: str | None = None
+    backend: str | None = None
+    policy_hash: str | None = None
+    prompt_set: str | None = None
+    code_version: str | None = None
+
+
+LOOKUP_COLUMNS = (
+    "run_id",
+    "created_at",
+    "kind",
+    "origin",
+    "backend",
+    "policy_hash",
+    "prompt_set",
+    "code_version",
+)
+
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+_CREATED = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$")
+
+
+def lookup_of(row: RunRow) -> RunLookup:
+    """The lookup values of an imported run's row. ``ValueError`` when the row has no header."""
+    if row.kind is None or row.created_at is None:
+        raise ValueError(f"{row.run_id}: no run header in the row")
+    return RunLookup(**{c: getattr(row, c) for c in LOOKUP_COLUMNS})
+
+
+def created_time(created_at: str) -> datetime:
+    """A header's ``created_at`` (UTC ISO-8601 ending in Z, any fraction) as an aware datetime,
+    cut to the millisecond Cassandra's ``timestamp`` keeps. Sorting by it is sorting by time;
+    sorting the text is not ("12:00:05.1Z" sorts before "12:00:05Z")."""
+    m = _CREATED.fullmatch(created_at)
+    if m is None:
+        raise ValueError("created_at must be UTC ISO-8601 ending in Z")
+    whole = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=UTC)
+    millis = int((m.group(2) or "0")[:3].ljust(3, "0"))
+    return whole.replace(microsecond=millis * 1000)
+
+
+def document_key(doc_id: str) -> bytes | None:
+    """The archive's ``content_sha256`` for a record ``doc_id``, or ``None`` for an id that is
+    not a document's content hash (the run-level ``_run`` chain)."""
+    return bytes.fromhex(doc_id) if _SHA256_HEX.fullmatch(doc_id) else None
+
+
 class DojoRunStore:
     """Async access to the three dojo run tables, through ``store.session.run``."""
 
@@ -169,6 +228,30 @@ class DojoRunStore:
         cols = ", ".join(c for c in EVENT_COLUMNS if c not in ("run_id", "doc_id"))
         self._chain = p(
             f"SELECT {cols} FROM {keyspace}.dojo_run_events_by_doc WHERE run_id = ? AND doc_id = ?"
+        )
+
+        # Only what a reindex needs: the lookup values and the seal (its document heads), not
+        # the header blob.
+        self._all_runs = p(f"SELECT status, seal, {', '.join(LOOKUP_COLUMNS)} FROM {keyspace}.dojo_runs")
+        # The lookup rows hold only values fixed for a run, so these are plain upserts: a
+        # repeated or late write rewrites the same values.
+        self._put_by_doc = p(
+            f"INSERT INTO {keyspace}.dojo_runs_by_doc "
+            f"(content_sha256, created, run_id, created_at, kind, origin) VALUES (?, ?, ?, ?, ?, ?)"
+        )
+        day_rest = [c for c in LOOKUP_COLUMNS if c != "kind"]
+        self._put_by_day = p(
+            f"INSERT INTO {keyspace}.dojo_runs_by_day (day, kind, created, {', '.join(day_rest)}) "
+            f"VALUES (?, ?, ?, {', '.join('?' * len(day_rest))})"
+        )
+        self._by_doc = p(
+            f"SELECT run_id, created_at, kind, origin FROM {keyspace}.dojo_runs_by_doc "
+            f"WHERE content_sha256 = ?"
+        )
+        day_cols = ", ".join(LOOKUP_COLUMNS)
+        self._by_day = p(f"SELECT {day_cols} FROM {keyspace}.dojo_runs_by_day WHERE day = ?")
+        self._by_day_kind = p(
+            f"SELECT {day_cols} FROM {keyspace}.dojo_runs_by_day WHERE day = ? AND kind = ?"
         )
 
     async def get_run(self, run_id: str) -> RunRow | None:
@@ -219,3 +302,76 @@ class DojoRunStore:
         """Every imported event of one document in one run, in seq order."""
         rows = await run(self.s, self._chain, (run_id, doc_id))
         return [EventRow(run_id=run_id, doc_id=doc_id, **r) for r in rows]
+
+    async def put_lookups(self, run_row: RunLookup, doc_ids: Iterable[str]) -> int:
+        """Record the run under its day and under each document. Returns the documents
+        recorded (ids that are not content hashes are skipped)."""
+        created = created_time(run_row.created_at)
+        day_values = tuple(getattr(run_row, c) for c in LOOKUP_COLUMNS if c != "kind")
+        await run(self.s, self._put_by_day, (created.date(), run_row.kind, created, *day_values))
+        n = 0
+        for doc_id in sorted(set(doc_ids)):
+            key = document_key(doc_id)
+            if key is None:
+                continue
+            values = (key, created, run_row.run_id, run_row.created_at, run_row.kind, run_row.origin)
+            await run(self.s, self._put_by_doc, values)
+            n += 1
+        return n
+
+    async def runs_for_document(self, content_sha256: bytes) -> list[RunLookup]:
+        """Runs that imported this document, newest first."""
+        return [RunLookup(**r) for r in await run(self.s, self._by_doc, (content_sha256,))]
+
+    async def runs_on_day(self, day: date, kind: str | None = None) -> list[RunLookup]:
+        """Runs created on this UTC day, by kind, newest first within a kind."""
+        if kind is None:
+            rows = await run(self.s, self._by_day, (day,))
+        else:
+            rows = await run(self.s, self._by_day_kind, (day, kind))
+        return [RunLookup(**r) for r in rows]
+
+    async def imported_runs(self) -> list[RunRow]:
+        """Every run whose status is ``imported``, with only its status, seal and lookup values set.
+        Reads the whole ``dojo_runs`` table: for ``dojo reindex``, not for a follower pass."""
+        rows = await run(self.s, self._all_runs)
+        return [RunRow(**r) for r in rows if r["status"] == "imported"]
+
+
+async def with_status(store: DojoRunStore, found: list[RunLookup]) -> list[tuple[RunLookup, str | None]]:
+    """Each lookup with its run's status from ``dojo_runs`` (``None`` if the row is gone).
+    The lookups hold header values only. The reads run concurrently, not one round trip
+    after another."""
+    rows = await asyncio.gather(*(store.get_run(r.run_id) for r in found))
+    return [(r, row.status if row is not None else None) for r, row in zip(found, rows, strict=True)]
+
+
+def sealed_documents(row: RunRow) -> list[str]:
+    """The documents the seal stored with an imported row commits. ``ValueError`` when the row
+    holds no readable seal."""
+    try:
+        heads = json.loads(row.seal or b"")["doc_heads"]
+    except (ValueError, KeyError, TypeError):
+        raise ValueError(f"{row.run_id}: no readable seal in the row") from None
+    if not isinstance(heads, dict):
+        raise ValueError(f"{row.run_id}: no readable seal in the row")
+    return list(heads)
+
+
+async def reindex(store: DojoRunStore) -> tuple[int, int, int]:
+    """Write the lookup rows of every imported run from what the archive holds. For runs
+    imported before migration 0004; safe to repeat. Each run's documents come from the seal
+    stored with its ``imported`` row, not from ``dojo_run_docs``, which a later import of the
+    run may be rewriting before its readback fails. A row with no run header or no readable
+    seal (never written by the follower) is skipped, not fatal.
+    Returns ``(runs, documents, skipped)``."""
+    runs = docs = skipped = 0
+    for row in await store.imported_runs():
+        try:
+            lookup, doc_ids = lookup_of(row), sealed_documents(row)
+        except ValueError:
+            skipped += 1
+            continue
+        docs += await store.put_lookups(lookup, doc_ids)
+        runs += 1
+    return runs, docs, skipped

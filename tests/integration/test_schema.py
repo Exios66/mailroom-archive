@@ -26,6 +26,8 @@ TABLES = {
     "dojo_runs",
     "dojo_run_docs",
     "dojo_run_events_by_doc",
+    "dojo_runs_by_doc",
+    "dojo_runs_by_day",
 }
 
 

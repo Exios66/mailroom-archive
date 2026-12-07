@@ -1,7 +1,9 @@
 """The dojo run follower: the toggle, verify-before-import, the seal bound, and chain parity."""
 
+import asyncio
 import json
 from dataclasses import replace
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 import pytest
@@ -23,7 +25,16 @@ from mailroom_record.seal import list_seals
 
 from mailroom_archive.dojo.chain import check_imported, check_rows, check_run
 from mailroom_archive.dojo.follower import DojoRunFollower
-from mailroom_archive.dojo.store import BATCH_ROWS, DocRow, RunRow
+from mailroom_archive.dojo.store import (
+    BATCH_ROWS,
+    DocRow,
+    RunLookup,
+    RunRow,
+    created_time,
+    document_key,
+    reindex,
+    with_status,
+)
 from mailroom_archive.store.session import StoreUnavailable
 
 
@@ -333,3 +344,143 @@ async def test_null_hash_columns_are_reported_not_raised(tmp_path):
     store.docs_["r1"][DOC_B] = replace(store.docs_["r1"][DOC_B], head_hash=None)
     _, report = await check_imported(store, "r1")
     assert {"column_mismatch", "doc_head"} <= set(report.counts())
+
+
+# --- lookups: runs by document and by day ---------------------------------------------
+
+
+def run_ids(lookups):
+    return [r.run_id for r in lookups]
+
+
+async def test_an_imported_run_is_listed_under_each_document_and_its_day(tmp_path):
+    rec = record_store(tmp_path / "rec")
+    append(rec, DOC_A, 2)
+    append(rec, "_run", 1)  # the run-level chain: imported, but not a document
+    seal_run(rec.log, "r1")
+    store = FakeRunStore()
+    [out] = await follower(store, rec.root).sync_once()
+    assert out.status == "imported"
+    assert run_ids(await store.runs_for_document(bytes.fromhex(DOC_A))) == ["r1"]
+    assert set(store.by_doc) == {bytes.fromhex(DOC_A)}
+    [day] = await store.runs_on_day(date(2026, 12, 1))
+    assert (day.run_id, day.kind, day.prompt_set) == ("r1", "specialist_only", "deploy_v1")
+
+
+async def test_runs_that_did_not_import_are_not_listed(tmp_path):
+    """Only a clean readback reaches the lookups: refused, waiting and mismatched runs do not."""
+    tampered = sealed_run(tmp_path / "a", "r1")
+    (tampered.root / "runs" / "r1" / "run.json").write_bytes(b"{}")
+    waiting = record_store(tmp_path / "b", "r2")
+    append(waiting, DOC_A, 1)
+    mismatched = sealed_run(tmp_path / "c", "r3")
+    store = FakeRunStore()
+    assert (await follower(store, tampered.root).sync_once())[0].status == "refused"
+    assert (await follower(store, waiting.root).sync_once())[0].status == "waiting"
+    store.tamper = lambda r: None if r.seq == 0 else r
+    assert (await follower(store, mismatched.root).sync_once())[0].status == "mismatch"
+    assert store.by_doc == {} and store.by_day == {}
+
+
+@pytest.mark.parametrize("rows_written", [0, 1, 2], ids=["none", "day-only", "day-and-one-doc"])
+async def test_lookups_are_written_before_the_run_is_marked_imported(tmp_path, rows_written):
+    """An outage part way through the lookups leaves the run unimported, so the next pass
+    writes them all again: a run marked imported always has every lookup row."""
+    rec = sealed_run(tmp_path / "rec")
+    store = FakeRunStore()
+    store.fail_lookups_after = rows_written
+    with pytest.raises(StoreUnavailable):
+        await follower(store, rec.root).sync_once()
+    assert store.runs["r1"].status == "importing"
+    [out] = await follower(store, rec.root).sync_once()
+    assert out.status == "imported"
+    for doc in (DOC_A, DOC_B):
+        assert run_ids(await store.runs_for_document(bytes.fromhex(doc))) == ["r1"]
+    assert run_ids(await store.runs_on_day(date(2026, 12, 1))) == ["r1"]
+
+
+async def test_a_document_lists_its_runs_newest_first(tmp_path):
+    store = FakeRunStore()
+    # The ids sort the other way, so a tie broken by run_id would show.
+    for run_id, created in (("earlier", "2026-12-01T12:00:05Z"), ("later", "2026-12-01T12:00:05.1Z")):
+        rec = sealed_run(tmp_path / run_id, run_id, created_at=created)
+        await follower(store, rec.root).sync_once()
+    assert run_ids(await store.runs_for_document(bytes.fromhex(DOC_A))) == ["later", "earlier"]
+
+
+async def test_reindex_fills_the_lookups_of_runs_imported_before_them(tmp_path):
+    store = FakeRunStore()
+    rec = sealed_run(tmp_path / "rec")
+    await follower(store, rec.root).sync_once()
+    waiting = record_store(tmp_path / "w", "r2")
+    await follower(store, waiting.root).sync_once()
+    store.by_doc.clear()
+    store.by_day.clear()
+    store.runs["bare"] = RunRow(run_id="bare", status="imported")  # no header: not the follower's
+    store.runs["no-seal"] = replace(store.runs["r1"], run_id="no-seal", seal=None)
+    assert await reindex(store) == (1, 2, 2)
+    assert set(store.by_doc) == {bytes.fromhex(DOC_A), bytes.fromhex(DOC_B)}
+    assert run_ids(await store.runs_on_day(date(2026, 12, 1))) == ["r1"]
+    assert await reindex(store) == (1, 2, 2)  # repeatable
+
+
+async def test_reindex_takes_documents_from_the_imported_seal_not_the_document_rows(tmp_path):
+    """Regression (review of PR 6): a later import writes its document rows before its
+    readback, and may fail it. Reindex must not index a document only that import holds."""
+    store = FakeRunStore()
+    rec = sealed_run(tmp_path / "rec")
+    await follower(store, rec.root).sync_once()
+    store.docs_["r1"][DOC_C] = DocRow("r1", DOC_C, 0, b"\x0c" * 32, 1)  # a re-import in flight
+    store.by_doc.clear()
+    store.by_day.clear()
+    assert await reindex(store) == (1, 2, 0)
+    assert set(store.by_doc) == {bytes.fromhex(DOC_A), bytes.fromhex(DOC_B)}
+
+
+@pytest.mark.parametrize(
+    ("created_at", "expected"),
+    [
+        ("2026-12-01T12:00:05Z", datetime(2026, 12, 1, 12, 0, 5, tzinfo=UTC)),
+        ("2026-12-01T12:00:05.1Z", datetime(2026, 12, 1, 12, 0, 5, 100_000, tzinfo=UTC)),
+        ("2026-12-01T12:00:05.123987Z", datetime(2026, 12, 1, 12, 0, 5, 123_000, tzinfo=UTC)),
+    ],
+)
+def test_created_time_reads_the_header_to_the_millisecond(created_at, expected):
+    assert created_time(created_at) == expected
+
+
+@pytest.mark.parametrize("bad", ["2026-12-01T12:00:05", "2026-12-01 12:00:05Z", "2026-12-01T12:00:05+00:00"])
+def test_created_time_refuses_anything_but_utc_iso_with_z(bad):
+    with pytest.raises(ValueError, match="ending in Z"):
+        created_time(bad)
+
+
+@pytest.mark.parametrize(
+    ("doc_id", "key"),
+    [(DOC_A, bytes.fromhex(DOC_A)), ("_run", None), (DOC_A.upper(), None), (DOC_A[:-1], None)],
+)
+def test_only_a_content_hash_is_a_document_key(doc_id, key):
+    assert document_key(doc_id) == key
+
+
+async def test_listing_joins_each_runs_status_and_reads_them_concurrently():
+    """Regression (review of PR 6): one status read per listed run, awaited one after another.
+    Each read here waits until every read has started, so sequential reads time out."""
+    store = FakeRunStore()
+    store.runs["r1"] = RunRow(run_id="r1", status="imported")
+    store.runs["r2"] = RunRow(run_id="r2", status="mismatch")
+    found = [RunLookup(f"r{i}", "2026-12-01T12:00:00Z", "specialist_only") for i in (1, 2, 3)]
+    started, everyone = 0, asyncio.Event()
+    plain_get_run = store.get_run
+
+    async def get_run(run_id):
+        nonlocal started
+        started += 1
+        if started == len(found):
+            everyone.set()
+        await everyone.wait()
+        return await plain_get_run(run_id)
+
+    store.get_run = get_run
+    pairs = await asyncio.wait_for(with_status(store, found), timeout=1)
+    assert [(r.run_id, s) for r, s in pairs] == [("r1", "imported"), ("r2", "mismatch"), ("r3", None)]
