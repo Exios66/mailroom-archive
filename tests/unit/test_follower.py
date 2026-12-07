@@ -321,14 +321,13 @@ async def test_old_seq_cursor_replays_only_rows_the_idempotency_table_still_hold
 
 
 async def test_old_seq_cursor_on_an_idle_source_replays_nothing_and_keeps_new_rows(sql, target):
-    # Every row is older than ingest's memory, so none is replayed (no overlap here, which
-    # would re-scan the newest ten minutes as every pass does), and rows written after the
-    # first pass are still followed.
+    # Every row is older than ingest's memory, so none is replayed, not even the rows the
+    # default overlap re-scan would cover; rows written after the first pass are followed.
     unified(sql)
     parent(sql, identity="expired", doc="doc-a", timestamp=stamp(120))
     cursors = MemoryCursors()
     cursors.positions["follower:pipeline-a:audit_log"] = "1"
-    f = follower(sql, target, cursors, clock=lambda: NOW, overlap_seconds=0)
+    f = follower(sql, target, cursors, clock=lambda: NOW)
     await f.poll_once()
     parent(sql, identity="new", doc="doc-b", timestamp=stamp(0))
     await f.poll_once()

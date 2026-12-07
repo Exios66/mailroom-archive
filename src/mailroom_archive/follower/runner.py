@@ -95,9 +95,11 @@ class Follower:
             newest = newest.replace(tzinfo=UTC)
         window = REPLAY_SAFE_SECONDS - max(0, int((self.clock() - newest).total_seconds()))
         # Shifted in the source's own timestamp format. The pass then re-scans the overlap
-        # behind it, so the start sits that far later: the re-scan begins at end - window,
-        # or at end itself when every row is older than ingest's memory (replay none).
-        start = overlap_start(end, max(window, 0) - self.overlap_seconds)
+        # behind it, so the start sits that far later: the re-scan begins at end - window.
+        # When every row is older than ingest's memory it begins a second past the newest
+        # row, so none is replayed; new rows carry current times, far past that.
+        shift = window - self.overlap_seconds if window > 0 else -(self.overlap_seconds + 1)
+        start = overlap_start(end, shift)
         assert start is not None
         return start
 
