@@ -50,8 +50,14 @@ def assert_parity(store, rec):
 # --- the toggle ------------------------------------------------------------------------
 
 
-async def test_off_reads_neither_the_record_store_nor_the_archive(tmp_path):
+async def test_off_reads_neither_the_record_store_nor_the_archive(tmp_path, monkeypatch):
     rec = sealed_run(tmp_path / "rec")
+
+    def no_record_access(*a, **k):
+        raise AssertionError("the record store was opened")
+
+    for name in ("BlobStore", "EventLog", "verify_run", "list_seals"):
+        monkeypatch.setattr(f"mailroom_archive.dojo.follower.{name}", no_record_access)
     out = await DojoRunFollower(ExplodingStore(), rec.root, enabled=False).sync_once()
     assert out == []
 
