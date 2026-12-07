@@ -16,6 +16,7 @@ from cassandra.query import BatchStatement, BatchType
 
 from ..core.ids import event_id_us
 from ..seal.model import Seal
+from .cursors import CursorStore
 from .session import run
 
 _UUID_EPOCH_OFFSET = 0x01B21DD213814000
@@ -113,7 +114,8 @@ class FeedStore:
         self._put_seal = p(
             f"INSERT INTO {keyspace}.seals ({_SEAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
-        self._get_cursor = p(f"SELECT position FROM {keyspace}.cursors WHERE name = ?")
+        self.cursors = CursorStore(session, keyspace)
+        # the seal batch writes its shard's chain head in the same statement group
         self._put_cursor = p(f"INSERT INTO {keyspace}.cursors (name, position, updated_at) VALUES (?, ?, ?)")
 
     # Q6, bounded on both sides by ingest time (inclusive, microseconds)
@@ -164,8 +166,7 @@ class FeedStore:
         await run(self.s, b)
 
     async def get_cursor(self, name: str) -> str | None:
-        rows = await run(self.s, self._get_cursor, (name,))
-        return rows[0]["position"] if rows else None
+        return await self.cursors.get(name)
 
     async def put_cursor(self, name: str, position: str) -> None:
-        await run(self.s, self._put_cursor, (name, position, datetime.now(UTC)))
+        await self.cursors.put(name, position)
