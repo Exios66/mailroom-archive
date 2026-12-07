@@ -50,6 +50,54 @@ uv run mailroom-archive verify doc <doc_id> --json
 The spool must be on persistent storage under `MAILROOM_ARCHIVE_DATA_DIR`. If it isn't,
 startup logs `archive_spool_ephemeral`.
 
+## Read-only SQLite follower
+
+Run the ingest API first, then run one follower for each pipeline database:
+
+```bash
+uv run mailroom-archive follow --sqlite /path/to/mailroom.db --name pipeline-main --once
+uv run mailroom-archive follow --sqlite /path/to/mailroom.db --name pipeline-main
+```
+
+The follower uses `MAILROOM_ARCHIVE_TOKEN` and `--archive-url` (default
+`http://127.0.0.1:8544`) to send events through the running API. It also needs Cassandra
+access for the existing `cursors` table. Its Cassandra settings/keyspace must match the API.
+It does not start another shard writer or modify the pipeline database.
+
+Choose a stable `--name`, unique for that source database, and keep it on restarts. It
+namespaces both event identities and checkpoints. Run only one follower with that name;
+checkpoint ownership/leases are not implemented. Replacing the source with a different
+database requires a different name. Do not routinely reset cursors or change names:
+idempotency retention is 90 days, as in the foundation design.
+
+Each pass reads pages of `--page-size` rows (default and maximum 500) and closes each
+source snapshot before network work. `--overlap-seconds` (default 600) sets how far behind a
+timestamp checkpoint the addenda and documents streams re-scan; both options apply alike in
+continuous and `--once` mode. Checkpoints advance after every event from a source row is durably acknowledged,
+including an API spool acknowledgement. HTTP/storage errors leave unacknowledged work for
+replay. Continuous mode retries HTTP, SQL/storage and migration interruptions on its polling
+loop; `--once` exits unsuccessfully on an error. Malformed JSON, inconsistent parent/document
+identities and unsupported records stop the follower without skipping the source row.
+An individual event larger than the API's 4 MiB limit must be addressed before progress can
+continue; ordinary payload spilling over 16 KiB still happens in the archive writer.
+
+Initial audit rows and judge attempts are retained alongside later addenda, including
+rescores and resumed attempts. Each observed catalog revision includes the original fields
+under `payload.catalog_snapshot`; updates sharing a timestamp are distinguished by content.
+An observation's identity is its content hash, `updated_at` included, so the follower relies
+on the pipeline bumping `updated_at` on every change, as its keyset cursor already does.
+An observation older than the document's current stage is kept in the history but does not
+move the current stage (design §6.5b).
+An unchanged stage observation is not a new transition, and fast intermediate states between
+polls can be missed. The source's timestamp representation must be consistent within each
+cursor column, as it is in the pipeline's SQLite writer. The overlap window captures
+late updates within that window; older backdated changes require an explicit reconciliation.
+
+The CLI currently supports SQLite only. Arrival linking, trace sink integration, exact
+trace-derived transitions, upstream audit-hash verification and training-label exports are
+tracked in the [follow-on plan](superpowers/plans/2026-11-20-archive-following.md).
+`verify doc` checks the archive chain and payloads; it does not yet verify upstream audit hashes.
+
 ## Trust zone
 
 The archive holds full copies of what the pipeline sees: document bytes, senders, subjects
@@ -86,6 +134,11 @@ uv run pytest tests/unit                                   # no Docker needed
 CASSANDRA_HOSTS=127.0.0.1 uv run pytest -m integration     # single profile running
 ARCHIVE_PROFILE=small CASSANDRA_HOSTS=127.0.0.1 uv run pytest tests/fault -m fault
 ```
+
+There is no hosted CI. Before merging, run `uv run ruff check .`, the unit suite and the
+integration suite on the `single` profile, and quote each result in the pull request. A change
+to the write path, the spool or the Cassandra session also needs the fault suite on the `small`
+profile; a pull request that skips it says so.
 
 The fault tests stop and start the `mailroom-archive-cassandra-2-1` and `-3-1` containers.
 To run Docker-backed tests on another machine, set `ARCHIVE_VM_HOST` to its SSH alias and use
