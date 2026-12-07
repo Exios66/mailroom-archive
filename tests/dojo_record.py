@@ -1,0 +1,126 @@
+"""Helpers for the dojo run tests: synthetic mailroom_record stores and an in-memory run store.
+
+Every value here is synthetic: hex document ids, token node names, no document text.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from mailroom_record import BlobStore, EventLog, Run, seal_run
+
+from mailroom_archive.dojo.store import BATCH_ROWS, DocRow, EventRow, RunRow
+from mailroom_archive.store.session import StoreUnavailable
+
+DOC_A = "a" * 64
+DOC_B = "b" * 64
+DOC_C = "c" * 64
+
+
+def record_store(root: Path, run_id: str = "r1", *, backend: str = "mock") -> SimpleNamespace:
+    """An empty record store under ``root`` holding one run header."""
+    blobs = BlobStore(root)
+    log = EventLog(root, blobs)
+    log.create_run(
+        Run(
+            run_id=run_id,
+            kind="specialist_only",
+            backend=backend,
+            origin="native",
+            policy_name=None,
+            policy_hash=None,
+            prompt_set="deploy_v1",
+            prompt_hashes={},
+            agent_models={},
+            code_version=None,
+            label_snapshot_ids=[],
+            document_ids=[DOC_A, DOC_B],
+            caps={},
+            signed_by=None,
+            created_at="2026-12-01T12:00:00Z",
+            source={},
+        )
+    )
+    return SimpleNamespace(root=root, blobs=blobs, log=log, run_id=run_id)
+
+
+def append(rec: SimpleNamespace, doc_id: str, n: int, writer: str = "w0", node: str = "classify") -> None:
+    with rec.log.open_writer(rec.run_id, writer) as w:
+        for i in range(n):
+            w.append(
+                doc_id=doc_id,
+                node=node,
+                kind="decision",
+                attempt=i % 2,
+                tokens_in=10 + i,
+                latency_ms=1.5 * i,
+                decision={"chosen": "contract"},
+                payload={"step": i},
+            )
+
+
+def sealed_run(root: Path, run_id: str = "r1", sizes: dict[str, int] | None = None) -> SimpleNamespace:
+    """A run with one chain per document (``DOC_A``: 3, ``DOC_B``: 2 by default), sealed once."""
+    rec = record_store(root, run_id)
+    for doc, n in (sizes or {DOC_A: 3, DOC_B: 2}).items():
+        append(rec, doc, n)
+    seal_run(rec.log, run_id)
+    return rec
+
+
+def stored_lines(rec: SimpleNamespace) -> dict[tuple[str, int], dict]:
+    """Every stored line of the run, keyed by ``(doc_id, seq)``, as the record stores it."""
+    return {(s.raw["doc_id"], s.raw["seq"]): s.raw for s in rec.log.iter_stored(rec.run_id)}
+
+
+class FakeRunStore:
+    """``DojoRunStore``'s surface in memory, with injected outages and a row tamper hook."""
+
+    def __init__(self):
+        self.runs: dict[str, RunRow] = {}
+        self.docs_: dict[str, dict[str, DocRow]] = {}
+        self.events: dict[tuple[str, str], dict[int, EventRow]] = {}
+        self.writes = 0
+        self.fail_events_after: int | None = None  # put_events calls that succeed before an outage
+        self.tamper = None  # callable(EventRow) -> EventRow | None (None drops the row)
+
+    async def get_run(self, run_id: str) -> RunRow | None:
+        return self.runs.get(run_id)
+
+    async def put_run(self, row: RunRow) -> None:
+        self.writes += 1
+        self.runs[row.run_id] = replace(row, problems=dict(row.problems))
+
+    async def put_events(self, rows: list[EventRow]) -> None:
+        assert len({(r.run_id, r.doc_id) for r in rows}) == 1 and len(rows) <= BATCH_ROWS
+        if self.fail_events_after is not None:
+            if self.fail_events_after == 0:
+                raise StoreUnavailable("injected outage")
+            self.fail_events_after -= 1
+        self.writes += 1
+        for r in rows:
+            if self.tamper is not None:
+                r = self.tamper(r)
+                if r is None:
+                    continue
+            self.events.setdefault((r.run_id, r.doc_id), {})[r.seq] = r
+
+    async def put_doc(self, row: DocRow) -> None:
+        self.writes += 1
+        self.docs_.setdefault(row.run_id, {})[row.doc_id] = row
+
+    async def docs(self, run_id: str) -> list[DocRow]:
+        return list(self.docs_.get(run_id, {}).values())
+
+    async def chain(self, run_id: str, doc_id: str) -> list[EventRow]:
+        rows = self.events.get((run_id, doc_id), {})
+        return [rows[s] for s in sorted(rows)]
+
+
+class ExplodingStore:
+    """Any use is a test failure: proves the follower left the archive alone."""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the store was used: {name}")

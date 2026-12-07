@@ -36,6 +36,9 @@ All settings come from environment variables:
 | `MAILROOM_ARCHIVE_DATA_DIR` | `./data` | spool (`spool.db`) and blobs (`blobs/`) |
 | `MAILROOM_ARCHIVE_SHARDS` | `64` | writer shards |
 | `MAILROOM_ARCHIVE_QUEUE_SIZE` | `2000` | events per shard queue before 429 |
+| `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED` | `false` | turns on the dojo run follower ([Dojo runs](#dojo-runs)) |
+| `MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` | unset | the `mailroom_record` store the follower reads (required when on) |
+| `MAILROOM_ARCHIVE_DOJO_POLL_SECONDS` | `30` | seconds between `dojo follow` passes |
 
 Every route except `/healthz` needs `Authorization: Bearer <token>`. With an empty token, no
 request can authenticate, so set both before serving.
@@ -58,6 +61,40 @@ and extracted fields. Run it only on machines you control, and:
 - turn on client-to-node and node-to-node TLS for anything beyond the `single` profile;
 - turn on Cassandra authentication (`PasswordAuthenticator`) and give the archive its own role;
 - keep both API tokens secret, since reads expose document contents too.
+
+## Dojo runs
+
+The archive can hold copies of the Mailroom Dojo's runs: the append-only, hash-chained
+`mailroom_record` runs that the engine writes and the Dojo scores. It is off by default.
+Turn it on with `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED=true` and point
+`MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` at a record store. While it is off, `dojo sync` and
+`dojo follow` exit 0 without connecting to anything, and the `dojo_*` tables stay empty.
+
+```bash
+uv run mailroom-archive dojo sync              # one pass; exit 1 if a run is refused or mismatched
+uv run mailroom-archive dojo follow            # a pass every MAILROOM_ARCHIVE_DOJO_POLL_SECONDS
+uv run mailroom-archive dojo verify <run_id>   # re-check an imported run from Cassandra alone
+```
+
+The follower reads the record store and never writes to it. For each run it checks the
+seals, runs `verify_run`, and imports only a run that verifies. It copies each document's
+chain up to the latest seal into `dojo_run_events_by_doc`. Each row keeps the stored line
+byte for byte, so the archive can recompute every hash and link on its own. Before it marks
+a run `imported`, it reads every chain back from Cassandra and checks it against the seal.
+A run's state is in `dojo_runs.status`:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | no seal yet |
+| `refused` | does not verify (failing problem kinds in `problems`), or the archive already holds a different run under that id |
+| `pruned` | pruned in the record store; unpack it there to import it |
+| `importing` | a pass is copying it, or one died part way (the next pass finishes it) |
+| `mismatch` | the readback disagreed with the seal (`problems`); the next pass imports it again |
+| `imported` | every chain up to `seal_n` matches the record |
+
+Events written after the latest seal wait for the next seal. The record package is the
+optional `dojo` extra, pinned to one `mailroom-dojo` commit in `pyproject.toml`
+(`[tool.uv.sources]`). The dev group installs it, so the tests always have it.
 
 ## Tests
 

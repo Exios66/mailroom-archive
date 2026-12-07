@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     shards: int = 64
     queue_size: int = 2000
+    # Dojo run follower (mailroom_archive.dojo): off unless enabled; needs the dojo extra.
+    dojo_runs_enabled: bool = False
+    dojo_record_root: Path | None = None
+    dojo_poll_seconds: Annotated[float, Field(gt=0)] = 30.0
 
     @field_validator("cassandra_hosts", mode="before")
     @classmethod

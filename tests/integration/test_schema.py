@@ -20,6 +20,9 @@ def test_apply_schema_creates_all_tables(ks_session, ks):
         "seals",
         "cursors",
         "sim_runs",
+        "dojo_runs",
+        "dojo_run_docs",
+        "dojo_run_events_by_doc",
     }
 
 
