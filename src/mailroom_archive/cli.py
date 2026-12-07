@@ -313,3 +313,79 @@ def dojo_verify(run_id: str, as_json: bool = typer.Option(False, "--json")) -> N
         for p in report.problems:
             typer.echo(f"  {p.kind} doc={p.doc_id} seq={p.seq} {p.detail}")
     raise typer.Exit(0 if report.ok else 1)
+
+
+@dojo_app.command("runs")
+def dojo_runs(
+    doc: str | None = typer.Option(None, "--doc", help="a document's content SHA-256 (64 hex)"),
+    day: str | None = typer.Option(None, "--day", help="a UTC day, YYYY-MM-DD"),
+    kind: str | None = typer.Option(None, "--kind", help="with --day: only runs of this kind"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """List imported runs that touched a document, or that were created on a day, newest first."""
+    import dataclasses
+    import json
+    from datetime import date
+
+    from .dojo.store import DojoRunStore, RunLookup, document_key
+    from .store.session import connect
+
+    if (doc is None) == (day is None):
+        raise typer.BadParameter("give exactly one of --doc and --day", param_hint="--doc/--day")
+    if kind is not None and day is None:
+        raise typer.BadParameter("--kind goes with --day", param_hint="--kind")
+    key = document_key(doc) if doc is not None else None
+    if doc is not None and key is None:
+        raise typer.BadParameter("must be 64 lowercase hex characters", param_hint="--doc")
+    on: date | None = None
+    if day is not None:
+        try:
+            on = date.fromisoformat(day)
+        except ValueError:
+            raise typer.BadParameter("must be a date, YYYY-MM-DD", param_hint="--day") from None
+
+    async def listing(store: DojoRunStore) -> list[tuple[RunLookup, str | None]]:
+        if key is not None:
+            found = await store.runs_for_document(key)
+        else:
+            assert on is not None
+            found = await store.runs_on_day(on, kind)
+        # The lookups hold header values only; the run's state is in dojo_runs.
+        out = []
+        for r in found:
+            row = await store.get_run(r.run_id)
+            out.append((r, row.status if row is not None else None))
+        return out
+
+    s = Settings()
+    session = connect(s.cassandra_hosts, username=s.cassandra_username, password=s.cassandra_password)
+    try:
+        rows = asyncio.run(listing(DojoRunStore(session, s.keyspace)))
+    finally:
+        session.cluster.shutdown()
+    for r, status in rows:
+        if as_json:
+            typer.echo(json.dumps({**dataclasses.asdict(r), "status": status}))
+        else:
+            typer.echo(f"{r.created_at} {r.run_id} {r.kind} {status or '-'}")
+
+
+@dojo_app.command("reindex")
+def dojo_reindex() -> None:
+    """Fill the by-document and by-day lookups for runs imported before migration 0004.
+
+    Reads only the archive (dojo_runs and dojo_run_docs), so it needs neither the toggle nor
+    the record store. Safe to repeat. Exits 1 when an imported row has no run header."""
+    from .dojo.store import DojoRunStore, reindex
+    from .store.session import connect
+
+    s = Settings()
+    session = connect(s.cassandra_hosts, username=s.cassandra_username, password=s.cassandra_password)
+    try:
+        runs, docs, skipped = asyncio.run(reindex(DojoRunStore(session, s.keyspace)))
+    finally:
+        session.cluster.shutdown()
+    typer.echo(f"reindexed {runs} imported runs ({docs} document rows)")
+    if skipped:
+        typer.echo(f"skipped {skipped} imported rows with no run header", err=True)
+        raise typer.Exit(1)

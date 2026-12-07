@@ -20,6 +20,10 @@ once and reads neither the record store nor Cassandra. On, each pass lists the r
 5. Reads every imported chain back from Cassandra and re-verifies it
    (``dojo.chain.check_run``). Only a clean readback marks the run ``imported``; otherwise it
    is ``mismatch`` with the problem kinds counted, and the next pass imports it again.
+6. After a clean readback, and before marking the run ``imported``, records the run in the
+   lookups (``dojo_runs_by_doc`` for each sealed document, ``dojo_runs_by_day``). They hold
+   only header values, fixed for the run, so a write that a lost claim or a crash leaves
+   behind is still true; written first, a run marked ``imported`` always has them.
 
 Re-running a pass is safe: rows are keyed by ``(run_id, doc_id, seq)`` and rewritten with
 the same values, so a pass that died part way is finished by the next. Each new seal copies
@@ -51,7 +55,7 @@ from mailroom_record.seal import SealCorrupt, list_seals
 
 from ..store.session import StoreUnavailable
 from .chain import check_run
-from .store import ABSENT, BATCH_ROWS, DocRow, DojoRunStore, EventRow, RunRow
+from .store import ABSENT, BATCH_ROWS, DocRow, DojoRunStore, EventRow, RunRow, lookup_of
 
 log = structlog.get_logger("mailroom_archive.dojo")
 
@@ -249,6 +253,7 @@ class DojoRunFollower:
                 problems=chains.counts(),
                 base=base,
             )
+        await self.store.put_lookups(lookup_of(base), seal.doc_heads)
         now = self.clock()
         done = replace(base, status="imported", checked_at=now, imported_at=now)
         if not await self.store.cas_run(done, base.claim):

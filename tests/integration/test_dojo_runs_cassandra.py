@@ -1,6 +1,7 @@
 """The dojo run follower against Cassandra: an imported run reads back as the record's chains."""
 
 from dataclasses import replace
+from datetime import date
 from uuid import uuid4
 
 import pytest
@@ -10,7 +11,7 @@ from mailroom_record.seal import list_seals
 
 from mailroom_archive.dojo.chain import check_imported, check_run
 from mailroom_archive.dojo.follower import DojoRunFollower
-from mailroom_archive.dojo.store import ABSENT, BATCH_ROWS, DocRow, DojoRunStore, RunRow
+from mailroom_archive.dojo.store import ABSENT, BATCH_ROWS, DocRow, DojoRunStore, RunRow, reindex
 
 pytestmark = pytest.mark.integration
 
@@ -81,3 +82,40 @@ async def test_a_document_head_never_moves_back(dojo_store):
     [row] = await dojo_store.docs("it-heads")
     assert (row.head_seq, row.head_hash) == (7, b"\x07" * 32)
     assert await dojo_store.put_doc(DocRow("it-heads", DOC_A, 9, b"\x09" * 32, 10))
+
+
+async def test_lookups_list_runs_by_document_and_by_day_in_order(tmp_path, ks_session, ks, dojo_store):
+    """Cassandra's clustering order is the listing order: newest first by time, not by text
+    ("05.1Z" sorts before "05Z" as text), and a day lists each kind's runs together. The ids
+    sort the other way, so a lost fraction (a tie broken by run_id) shows."""
+    doc, other = "d" * 64, "e" * 64  # documents no other test in this keyspace uses
+    runs = {
+        "it-lk-earlier": ("2031-01-02T08:00:05Z", {doc: 2}),
+        "it-lk-later": ("2031-01-02T08:00:05.1Z", {doc: 1, other: 1}),
+        "it-lk-next-day": ("2031-01-03T00:00:00Z", {other: 1}),
+    }
+    for run_id, (created, sizes) in runs.items():
+        rec = sealed_run(tmp_path / run_id, run_id, sizes, created_at=created)
+        [out] = await DojoRunFollower(dojo_store, rec.root, enabled=True).sync_once()
+        assert out.status == "imported"
+    by_doc = await dojo_store.runs_for_document(bytes.fromhex(doc))
+    assert [r.run_id for r in by_doc] == ["it-lk-later", "it-lk-earlier"]
+    assert [r.run_id for r in await dojo_store.runs_for_document(bytes.fromhex(other))] == [
+        "it-lk-next-day",
+        "it-lk-later",
+    ]
+    day = await dojo_store.runs_on_day(date(2031, 1, 2))
+    assert [r.run_id for r in day] == ["it-lk-later", "it-lk-earlier"]
+    assert day[0].created_at == "2031-01-02T08:00:05.1Z" and day[0].prompt_set == "deploy_v1"
+    assert await dojo_store.runs_on_day(date(2031, 1, 2), "full_pipeline") == []
+    assert len(await dojo_store.runs_on_day(date(2031, 1, 2), "specialist_only")) == 2
+
+    for table in ("dojo_runs_by_doc", "dojo_runs_by_day"):
+        ks_session.execute(f"TRUNCATE {ks}.{table}", timeout=60)
+    runs_done, docs_done, _ = await reindex(dojo_store)  # other tests' hand-made rows are skipped
+    assert runs_done >= 3 and docs_done >= 4  # every imported run in the keyspace, these included
+    assert [r.run_id for r in await dojo_store.runs_for_document(bytes.fromhex(doc))] == [
+        "it-lk-later",
+        "it-lk-earlier",
+    ]
+    assert [r.run_id for r in await dojo_store.runs_on_day(date(2031, 1, 3))] == ["it-lk-next-day"]
