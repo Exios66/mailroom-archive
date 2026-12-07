@@ -127,7 +127,7 @@ analytics engine but fights the correction/status model and its replication is h
 run on small boxes.
 
 **Engine variant.** ScyllaDB speaks the same protocol and needs much less memory. The
-design avoids features Scylla lacks except compaction, which `schema apply` picks per
+design avoids features Scylla lacks except compaction, which `schema migrate` picks per
 profile (Scylla has no `UnifiedCompactionStrategy`; it gets `IncrementalCompactionStrategy`
 or leveled), so a Scylla profile needs no application code changes (§10).
 
@@ -1105,7 +1105,7 @@ src/mailroom_archive/
   analyze/        DuckDB views and CLI
   sim/            generators, scenarios, runner, faults, checker
   cli.py          Typer entry point `mailroom-archive`
-schema/           CQL files (one per table), applied by `mailroom-archive schema apply`
+schema/           bootstrap CQL and numbered migrations, applied by `mailroom-archive schema migrate`
 scenarios/        simulator YAML
 ops/              compose files and profiles, Grafana, Prometheus
 tests/            unit, contract (upstream hash parity, sink protocol), integration (compose)
