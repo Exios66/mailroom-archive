@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS {ks}.dojo_runs (
     seal_event_count  bigint,
     seal_documents    int,
     seal              blob,                      -- canonical JSON of that seal, so the archive can re-check it
+    claim             uuid,                      -- the import in progress; its later writes need it
     checked_at        timestamp,
     imported_at       timestamp
 );

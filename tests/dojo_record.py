@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 from mailroom_record import BlobStore, EventLog, Run, seal_run
 
@@ -95,9 +96,15 @@ class FakeRunStore:
             hook, self.before_cas = self.before_cas, None
             hook(self)
         current = self.runs.get(row.run_id)
-        if isinstance(expected, Absent) and current is not None:
+        if isinstance(expected, Absent):
+            if current is not None:
+                return False
+        elif current is None:
             return False
-        if not isinstance(expected, Absent) and (current is None or current.seal_hash != expected):
+        elif isinstance(expected, UUID):
+            if current.claim != expected:
+                return False
+        elif current.seal_hash != expected:
             return False
         self.writes += 1
         self.runs[row.run_id] = replace(row, problems=dict(row.problems))

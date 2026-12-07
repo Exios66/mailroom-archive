@@ -100,8 +100,10 @@ comparison with the record store would catch that.
 
 Every write to `dojo_runs` is a lightweight transaction. It succeeds only if the row still has
 the seal hash the follower last read. So two followers can never mix two different runs under
-one id. A follower that loses that race reports the run as `busy` and tries again on its next
-pass. A run that differs from the one the archive already holds under that id is reported as
+one id. Each claim also stores a fresh token, and every later write from that import needs the
+token. So if two imports of the same run overlap, the later claim takes over and the earlier
+import cannot overwrite the run's state. A follower that loses either race reports the run as
+`busy` and tries again on its next pass. A run that differs from the one the archive already holds under that id is reported as
 `refused`, and the archive's row and events stay as they are.
 
 Events written after the latest seal wait for the next seal. The record package is the

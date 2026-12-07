@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import structlog
 from mailroom_record import BlobStore, EventLog, Seal, verify_run
@@ -223,6 +224,7 @@ class DojoRunFollower:
             seal_event_count=seal.event_count,
             seal_documents=len(seal.doc_heads),
             seal=canonical_json(seal.model_dump(mode="json")),
+            claim=uuid4(),
         )
         expected = ABSENT if existing is None else existing.seal_hash
         if not await self.store.cas_run(replace(base, checked_at=self.clock()), expected):
@@ -249,7 +251,7 @@ class DojoRunFollower:
             )
         now = self.clock()
         done = replace(base, status="imported", checked_at=now, imported_at=now)
-        if not await self.store.cas_run(done, base.seal_hash):
+        if not await self.store.cas_run(done, base.claim):
             return RunOutcome(run_id, "busy", BUSY)
         return RunOutcome(run_id, "imported", f"seal {seal.n}: {chains.events} events", written)
 
@@ -313,7 +315,8 @@ class DojoRunFollower:
         base: RunRow | None = None,
     ) -> RunOutcome:
         """Record a state other than ``imported``. A run already imported keeps its row's
-        seal and header (what the archive holds); only status, detail and problems change."""
+        seal and header (what the archive holds); only status, detail and problems change.
+        ``busy`` when another follower changed the row first."""
         assert self.store is not None
         existing = await self.store.get_run(run_id)
         row = base or existing or RunRow(run_id=run_id, status=status)
@@ -324,7 +327,9 @@ class DojoRunFollower:
             row.problems,
         )
         if not same:
-            expected = ABSENT if existing is None else existing.seal_hash
+            # During an import (``base``) only that import's claim may write; otherwise the
+            # seal hash this pass read.
+            expected = base.claim if base is not None else ABSENT if existing is None else existing.seal_hash
             if not await self.store.cas_run(row, expected):
                 return RunOutcome(run_id, "busy", BUSY)
         return RunOutcome(run_id, status, detail)

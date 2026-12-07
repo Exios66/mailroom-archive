@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from uuid import UUID
 
 from cassandra.cluster import Session
 from cassandra.query import BatchStatement, BatchType
@@ -32,6 +33,7 @@ RUN_COLUMNS = (
     "seal_event_count",
     "seal_documents",
     "seal",
+    "claim",
     "checked_at",
     "imported_at",
 )
@@ -91,6 +93,7 @@ class RunRow:
     seal_event_count: int | None = None
     seal_documents: int | None = None
     seal: bytes | None = None
+    claim: UUID | None = None
     checked_at: datetime | None = None
     imported_at: datetime | None = None
 
@@ -134,15 +137,18 @@ class DojoRunStore:
         self.s, self.ks = session, keyspace
         p = session.prepare
         self._get_run = p(f"SELECT {', '.join(RUN_COLUMNS)} FROM {keyspace}.dojo_runs WHERE run_id = ?")
-        # Every dojo_runs write is a lightweight transaction conditioned on the seal hash the
-        # writer last read, so two followers can never interleave two different runs under
-        # one id (and LWT and plain writes are never mixed on one row).
+        # Every dojo_runs write is a lightweight transaction (LWT and plain writes are never
+        # mixed on one row). A claim is conditioned on the seal hash the writer last read, so
+        # two followers never interleave two different runs under one id; the claim stores a
+        # fresh token, and that import's later writes are conditioned on it, so an overlapping
+        # import of the same run takes over instead of both writing the run's state.
         self._insert_run = p(
             f"INSERT INTO {keyspace}.dojo_runs ({', '.join(RUN_COLUMNS)}) "
             f"VALUES ({', '.join('?' * len(RUN_COLUMNS))}) IF NOT EXISTS"
         )
         sets = ", ".join(f"{c} = ?" for c in RUN_COLUMNS if c != "run_id")
         self._update_run = p(f"UPDATE {keyspace}.dojo_runs SET {sets} WHERE run_id = ? IF seal_hash = ?")
+        self._update_claimed = p(f"UPDATE {keyspace}.dojo_runs SET {sets} WHERE run_id = ? IF claim = ?")
         self._put_doc = p(
             f"INSERT INTO {keyspace}.dojo_run_docs (run_id, doc_id, head_seq, head_hash, events) "
             f"VALUES (?, ?, ?, ?, ?)"
@@ -166,14 +172,16 @@ class DojoRunStore:
         r = rows[0]
         return RunRow(**{**r, "problems": dict(r["problems"] or {})})
 
-    async def cas_run(self, row: RunRow, expected: bytes | None | Absent) -> bool:
-        """Write ``row`` only if the stored row's ``seal_hash`` is still ``expected`` (``ABSENT``:
-        only if there is no row yet). Returns whether it was applied."""
+    async def cas_run(self, row: RunRow, expected: bytes | None | Absent | UUID) -> bool:
+        """Write ``row`` only if the stored row still matches ``expected``: ``ABSENT``, no row
+        yet; bytes or ``None``, its ``seal_hash``; a ``UUID``, its ``claim``. Returns whether it
+        was applied."""
         if isinstance(expected, Absent):
             rows = await run(self.s, self._insert_run, tuple(getattr(row, c) for c in RUN_COLUMNS))
         else:
             values = tuple(getattr(row, c) for c in RUN_COLUMNS if c != "run_id")
-            rows = await run(self.s, self._update_run, (*values, row.run_id, expected))
+            stmt = self._update_claimed if isinstance(expected, UUID) else self._update_run
+            rows = await run(self.s, stmt, (*values, row.run_id, expected))
         return bool(rows and rows[0].get("[applied]"))
 
     async def put_events(self, rows: list[EventRow]) -> None:

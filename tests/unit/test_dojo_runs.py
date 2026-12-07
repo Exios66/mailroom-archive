@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from dojo_record import (
@@ -167,6 +168,22 @@ async def test_a_follower_racing_another_run_under_the_same_id_backs_off(tmp_pat
     assert store.runs["r1"].seal_hash == b"\x01" * 32
     [out] = await follower(store, other.root).sync_once()
     assert out.status == "refused" and store.events == {}
+
+
+async def test_an_overlapping_import_of_the_same_run_takes_over_the_row(tmp_path):
+    """Regression (review of PR 2): writes after the claim were conditioned on the seal hash
+    alone, so two imports of one run could flip each other's state. Now the last claim owns
+    the row: the earlier import's final write is refused and it reports busy."""
+    rec = sealed_run(tmp_path / "rec")
+    store = FakeRunStore()
+    other = uuid4()
+
+    def second_claims(s):  # another follower claims the same run just before our final write
+        s.runs["r1"] = replace(s.runs["r1"], claim=other, status="importing")
+
+    store.before_cas = lambda s: setattr(s, "before_cas", second_claims)  # skip our own claim
+    [out] = await follower(store, rec.root).sync_once()
+    assert out.status == "busy" and (store.runs["r1"].claim, store.runs["r1"].status) == (other, "importing")
 
 
 async def test_a_conflicting_run_leaves_the_imported_row_as_it_was(tmp_path):

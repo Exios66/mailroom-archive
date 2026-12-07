@@ -1,6 +1,7 @@
 """The dojo run follower against Cassandra: an imported run reads back as the record's chains."""
 
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from dojo_record import DOC_A, sealed_run, stored_lines
@@ -61,4 +62,9 @@ async def test_run_rows_change_only_from_the_seal_hash_the_writer_read(dojo_stor
     claim_b = RunRow(run_id="it-cas", status="importing", seal_n=0, seal_hash=b)
     assert not await dojo_store.cas_run(claim_b, None)  # stale: a claimed it first
     assert (await dojo_store.get_run("it-cas")).seal_hash == a
-    assert await dojo_store.cas_run(replace(claim_a, status="imported"), a)
+    token, later = uuid4(), uuid4()
+    assert await dojo_store.cas_run(replace(claim_a, claim=token), a)
+    assert await dojo_store.cas_run(replace(claim_a, claim=later), a)  # an overlapping import takes over
+    assert not await dojo_store.cas_run(replace(claim_a, status="imported", claim=token), token)
+    assert await dojo_store.cas_run(replace(claim_a, status="imported", claim=later), later)
+    assert (await dojo_store.get_run("it-cas")).status == "imported"
