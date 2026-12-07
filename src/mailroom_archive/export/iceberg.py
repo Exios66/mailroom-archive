@@ -248,15 +248,18 @@ class IcebergSink:
             done += 1
         return done, skipped
 
-    def write_seals(self, day: int, seals: list[Seal]) -> bool:
+    def seal_hashes(self, day: int) -> set[str]:
         from pyiceberg.expressions import StartsWith
 
-        have: set[str] = set()
-        if self.seals.current_snapshot() is not None:
-            t = self.seals.scan(
-                row_filter=StartsWith("bucket", str(day)), selected_fields=("seal_hash",)
-            ).to_arrow()
-            have = set(t.column("seal_hash").to_pylist())
+        if self.seals.current_snapshot() is None:
+            return set()
+        t = self.seals.scan(
+            row_filter=StartsWith("bucket", str(day)), selected_fields=("seal_hash",)
+        ).to_arrow()
+        return set(t.column("seal_hash").to_pylist())
+
+    def write_seals(self, day: int, seals: list[Seal]) -> bool:
+        have = self.seal_hashes(day)
         new = [s for s in seals if s.seal_hash.hex() not in have]  # seals are never rewritten
         if not new:
             return False

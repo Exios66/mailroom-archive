@@ -11,7 +11,7 @@ from mailroom_archive.analyze.views import connect, iceberg_state
 from mailroom_archive.cli import app
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
 from mailroom_archive.core.ids import event_id_us
-from mailroom_archive.export.exporter import RESCAN_US, WATERMARK, Exporter
+from mailroom_archive.export.exporter import RESCAN_US, Exporter, watermark_cursor
 from mailroom_archive.export.iceberg import VERSION_PROP, WATERMARK_PROP, open_tables
 from mailroom_archive.export.schema import SchemaDrift
 from mailroom_archive.export.sinks import make_sinks
@@ -76,8 +76,10 @@ async def test_each_chunk_is_one_snapshot_carrying_its_watermark(world):
     await run(store, feed, root, t + 10 * MIN, blobs=blobs)(since_us=t - HOUR_US)
     events, _ = open_tables(root, create=False)
     snap = events.current_snapshot()
-    assert int(snap.summary.additional_properties[WATERMARK_PROP]) == int(feed.cursors["exporter.events"])
-    assert iceberg_state(root).watermark_us == int(feed.cursors["exporter.events"])
+    assert int(snap.summary.additional_properties[WATERMARK_PROP]) == int(
+        feed.cursors[watermark_cursor("iceberg")]
+    )
+    assert iceberg_state(root).watermark_us == int(feed.cursors[watermark_cursor("iceberg")])
 
 
 async def test_rerun_adds_no_snapshot(world):
@@ -253,7 +255,8 @@ async def test_older_events_filled_into_a_new_sink_keep_their_feed_values(world)
     # a later window that holds only the new event: doc-0 is touched again, and Iceberg lacks
     # its first six events, which are older than the window
     new_us = event_id_us(store.feed_rows[-1].event_id)
-    feed.cursors[WATERMARK] = str(new_us - 1 + RESCAN_US)
+    for sink in ("parquet", "iceberg"):  # as if Iceberg had been on all along, but lost rows
+        feed.cursors[watermark_cursor(sink)] = str(new_us - 1 + RESCAN_US)
     rep = await run(store, feed, root, new_us + 10 * MIN, blobs=blobs)()
     assert rep.window_from_us == new_us - 1
     con = connect(root, "iceberg")

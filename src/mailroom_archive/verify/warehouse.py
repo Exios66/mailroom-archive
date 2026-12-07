@@ -19,7 +19,9 @@ Runs over either output: the plain Parquet files or one Iceberg snapshot.
   with events and no seals at all fails this way too, unless all its events are in one hour.
 
 Events written from `doc_timeline` because their feed row was missing (`feed_backfilled`) are
-not covered by any seal by construction; they are counted, not failed.
+not covered by any seal, unless the feed row landed after export: each choice the seals'
+counts allow is tried (`_best_cover`), and a shard-hour with too many choices to search is
+counted as undecided, not failed.
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ from ..seal.model import Leaf, SealCheck, verify_links, verify_shard_hour
 from ..writer.shards import FEED_SHARDS
 
 MAX_LISTED = 20
-MAX_BACKFILL_CHOICES = 10
+MAX_COVER_CHOICES = 4096  # choices of backfilled events _best_cover tries for one shard-hour
 # the sealer settles 10 minutes after an hour closes and may run hourly; the exporter copies
 # the seals on its next pass. An hour closed longer than this should have its seals here.
 SEAL_GRACE_US = 2 * HOUR_US
@@ -115,29 +117,36 @@ def _files(root: Path, manifest: dict) -> tuple[list[WarehouseCheck], set[str]]:
     return checks, good
 
 
-def _best_cover(seals, leaves: list[Leaf], maybe: list[Leaf], shard: int) -> list[SealCheck]:
+def _best_cover(seals, leaves: list[Leaf], maybe: list[Leaf], shard: int) -> tuple[list[SealCheck], bool]:
     """Check a shard-hour, deciding which backfilled events the seals cover.
 
     A backfilled event is sealed if its feed row landed after export, and unsealed if the row
-    was lost. Each choice is tried, fewest exclusions first; the hour passes if any choice
-    recomputes every root. With more than MAX_BACKFILL_CHOICES of them, only "all sealed"
-    and "none sealed" are tried.
+    was lost. One a late seal lists is sealed. Of the others, exactly as many as the seals'
+    event counts leave room for are sealed, and each choice of that many is tried; the hour
+    passes if any choice recomputes every root. With more than MAX_COVER_CHOICES choices the
+    search is not run: the hour is reported undecided (the second value), never failed.
     """
     from itertools import combinations
+    from math import comb
 
     if not maybe:
-        return verify_shard_hour(seals, leaves, shard=shard)
-    first = verify_shard_hour(seals, leaves + maybe, shard=shard)
+        return verify_shard_hour(seals, leaves, shard=shard), False
+    named = {i for s in seals for i in s.leaf_ids}
+    base = leaves + [m for m in maybe if m.event_id in named]
+    free = [m for m in maybe if m.event_id not in named]
+    first = verify_shard_hour(seals, base + free, shard=shard)
     if all(c.ok for c in first):
-        return first
-    sizes = range(1, len(maybe) + 1) if len(maybe) <= MAX_BACKFILL_CHOICES else [len(maybe)]
-    for k in sizes:
-        for out in combinations(range(len(maybe)), k):
-            keep = [m for i, m in enumerate(maybe) if i not in out]
-            res = verify_shard_hour(seals, leaves + keep, shard=shard)
-            if all(c.ok for c in res):
-                return res
-    return first
+        return first, False
+    k = sum(s.event_count for s in seals) - len(base)  # how many of the free ones are sealed
+    if not 0 <= k < len(free):
+        return first, False  # no choice fits the counts: the roots cannot recompute
+    if comb(len(free), k) > MAX_COVER_CHOICES:
+        return [SealCheck("cover_undecided", True, shard)], True
+    for keep in combinations(free, k):
+        res = verify_shard_hour(seals, base + list(keep), shard=shard)
+        if all(c.ok for c in res):
+            return res, False
+    return first, False
 
 
 def _iceberg_files(root: Path, snapshot_id: int | None):
@@ -304,9 +313,14 @@ def verify_warehouse(
     for s in seals:
         by_hour[(s.bucket, s.shard)].append(s)
     seal_bad: list[str] = []
+    undecided: list[str] = []
     for (bucket, shard), ss in sorted(by_hour.items()):
-        checks_ = _best_cover(ss, leaves.get((bucket, shard), []), maybe.get((bucket, shard), []), shard)
+        checks_, cut_short = _best_cover(
+            ss, leaves.get((bucket, shard), []), maybe.get((bucket, shard), []), shard
+        )
         seal_bad += [f"{bucket}/{shard}:{c.name}" for c in checks_ if not c.ok]
+        if cut_short:
+            undecided.append(f"{bucket}/{shard}")
     sealed_hours = {b for b, _ in by_hour}
     # per shard: a sealed hour with one shard's seals missing leaves that shard's events unchecked
     missing = {(b, s) for (b, s) in [*leaves, *maybe] if (b, s) not in by_hour}
@@ -323,6 +337,9 @@ def verify_warehouse(
         _check("seals_overdue", overdue),
         WarehouseCheck(
             name="hours_not_yet_sealed", ok=True, count=len(unsealed), examples=unsealed[:MAX_LISTED]
+        ),
+        WarehouseCheck(
+            name="seal_roots_undecided", ok=True, count=len(undecided), examples=undecided[:MAX_LISTED]
         ),
     ]
     return WarehouseReport(

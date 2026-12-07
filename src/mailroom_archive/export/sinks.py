@@ -37,6 +37,7 @@ class Sink(Protocol):
     def write_events(self, by_bucket: dict[str, pa.Table], *, watermark_us: int) -> int: ...
     def hour_ids(self, bucket: str) -> dict[str, bool]: ...
     def compact(self, closed_before_us: int) -> tuple[int, int]: ...
+    def seal_hashes(self, day: int) -> set[str]: ...
     def write_seals(self, day: int, seals: list[Seal]) -> bool: ...
 
 
@@ -138,15 +139,29 @@ class ParquetSink:
             done += 1
         return done, skipped
 
-    def write_seals(self, day: int, seals: list[Seal]) -> bool:
+    @staticmethod
+    def _seal_date(day: int) -> str:
         d = str(day)
-        date = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+        return f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+
+    def seal_hashes(self, day: int) -> set[str]:
+        old = self.wh.files("seals", f"seals/date={self._seal_date(day)}")
+        return set(self.wh.read(old).column("seal_hash").to_pylist()) if old else set()
+
+    def write_seals(self, day: int, seals: list[Seal]) -> bool:
+        """Add the day's new seals. The day is rewritten as one file holding the seals it had
+        and the new ones: a seal once exported is never dropped or changed."""
+        date = self._seal_date(day)
         old = self.wh.files("seals", f"seals/date={date}")
-        if old and sorted(self.wh.read(old).column("seal_hash").to_pylist()) == sorted(
-            s.seal_hash.hex() for s in seals
-        ):
+        kept = self.wh.read(old).cast(SEALS) if old else seal_rows([])
+        have = set(kept.column("seal_hash").to_pylist())
+        new = [s for s in seals if s.seal_hash.hex() not in have]
+        if not new:
             return False
-        self.wh.replace("seals", old, {"date": date}, seal_rows(seals))
+        merged = pa.concat_tables([kept, seal_rows(new)]).sort_by(
+            [("bucket", "ascending"), ("shard", "ascending"), ("seal_no", "ascending")]
+        )
+        self.wh.replace("seals", old, {"date": date}, merged)
         return True
 
 

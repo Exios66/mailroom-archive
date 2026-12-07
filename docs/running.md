@@ -143,10 +143,14 @@ traceback, until the first export holds events.
 The feed keeps 14 days. An exporter more than 13 days behind fails with `ttl_risk`; one more
 than 14 days behind (`feed_expired`) exports nothing and keeps its watermark, since events
 whose feed rows have expired would otherwise be skipped for good. To accept that gap, delete
-the cursor (`DELETE FROM <keyspace>.cursors WHERE name = 'exporter.events'`) and run
-`export --since <time>` from the oldest hour you still want. Documents touched since then are
-exported whole from their timelines; the others wait for the full `doc_timeline` reconcile,
-which is not built yet. The warehouse holds
+the output's cursor (`DELETE FROM <keyspace>.cursors WHERE name = 'exporter.events.parquet'`,
+or `exporter.events.iceberg`) and run `export --since <time>` from the oldest hour you still
+want. Documents touched since then are exported whole from their timelines; the others wait
+for the full `doc_timeline` reconcile, which is not built yet. Each output keeps its own
+cursor, so an output turned on later replays the 14 days the feed holds. An event whose
+spilled payload is missing from the blob store is never exported without it: the pass fails
+with `payload_missing` and the watermarks stay before its hour until the blob is restored.
+The warehouse holds
 document content, so keep it on an encrypted volume like the blob store. Design, choices and
 limits: [the analysis layer](superpowers/specs/2026-12-07-archive-analysis-layer.md).
 

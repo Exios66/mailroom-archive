@@ -44,18 +44,22 @@ tables already in the schema, so no migration is needed.
 
 ## 2. The exporter: incremental, idempotent, reconciled
 
-**Watermark.** The cursor `exporter.events` holds a microsecond watermark: every feed row with
-an ingest time at or before it has been read at least once. A pass reads from
-`watermark − 5 min` (re-scan: timeuuids minted slightly before a slow write become visible
-late) to `now − 2 min` (settle: writes still in flight are left for the next pass), one
-ingest hour at a time, and moves the watermark after each hour is written to every output.
-A crash between a write and the cursor update re-reads that hour, and dedupe makes the
-re-read a no-op.
+**Watermark.** Each output keeps its own cursor, `exporter.events.parquet` and
+`exporter.events.iceberg`, holding a microsecond watermark: every feed row with an ingest
+time at or before it has been read for that output at least once. A pass reads from the
+oldest watermark `− 5 min` (re-scan: timeuuids minted slightly before a slow write become
+visible late) to `now − 2 min` (settle: writes still in flight are left for the next pass),
+one ingest hour at a time, and after each hour moves every output's watermark up to it, never
+back. An output with no watermark (turned on later, or restored empty) starts where a first
+run does, so it replays everything the feed still holds. A crash between a write and the
+cursor update re-reads that hour, and dedupe makes the re-read a no-op.
 
 **Dedupe key.** `(doc_id, seq)`, the event's identity in the chain. Before writing, each
 output is asked which of the touched documents' keys it already holds; only missing rows are
 written. Outputs are checked separately, so turning Iceberg on later fills it from the
-timelines without rewriting the Parquet files (tested).
+timelines without rewriting the Parquet files (tested). Documents with no feed row in the
+last 14 days are not in that replay: they wait for the full `doc_timeline` reconcile, which
+is not built yet.
 
 **Source of truth.** The feed only says *which documents moved*; rows are built from
 `doc_timeline`, the chained record. For each touched document, every event up to the chunk's
@@ -65,7 +69,11 @@ when it was exported. For an event older than the window the feed is asked direc
 whose feed row exists is never mislabelled. If a feed row disagrees with the timeline
 (another `event_id` or `event_hash`), the timeline wins and `feed_mismatch` fails the pass.
 The head is read before the rows: both are written in one single-partition batch, so a head
-past the last row means rows are missing, and `head_ahead` fails the pass.
+past the last row (or a head above 0 over no rows at all) means rows are missing, and
+`head_ahead` fails the pass. An event whose spilled payload the blob store cannot supply is
+never written without it: it and the later events of its document are held back
+(`payload_missing` fails the pass), and the walk stops before the watermarks pass its hour,
+so the pass after the blob is restored exports them.
 
 **Reconciliation.** Every pass compares, for each whole closed hour in the window and the six
 hours before it, the feed's event ids per hour with each output's. Feed rows an output lacks
@@ -143,10 +151,14 @@ complete warehouse, and the manifest's SHA-256 per file makes the copy verifiabl
 - Every export chunk is one `append`, so one snapshot: readers see all of a chunk or none.
   Each snapshot records the watermark it brought the table to
   (`mailroom.export.watermark_us`), so `analyze --snapshots` shows what each snapshot
-  contained, and `--snapshot` or `--as-of` reads the table exactly as it was. A pass
-  exports only the seals of hours it has fully exported, so the seals snapshot paired with an
-  events snapshot (the one current until the events table next moved) never covers events
-  that snapshot lacks.
+  contained, and `--snapshot` or `--as-of` reads the table exactly as it was. A new seal
+  goes to an output only once that output holds every event the feed shows for the seal's
+  shard-hour: the exporter reads that shard-hour from the feed, writes any event the output
+  lacks first (a row that landed after its hour was reconciled, or an hour before a first
+  run's window), and holds the seal back if it still cannot (`seals_withheld` fails the
+  pass). So the seals snapshot paired with an events snapshot (the one current until the
+  events table next moved) never covers events that snapshot lacks. A seal once exported is
+  never dropped or changed, in either output.
 - Compaction is one copy-on-write `overwrite` of a closed hour. Nothing writes delete files,
   so every snapshot's data is plain Parquet; the reader and the verifier check this and refuse
   a snapshot that has them.
@@ -211,7 +223,11 @@ Because the sealer seals every shard of every closed hour, empty ones included, 
 warehouse` also fails a shard-hour that holds events but has no seal (`seals_overdue`) once
 the hour closed more than two hours ago and the warehouse holds a later hour. The newest
 exported hour is never required, since the warehouse cannot tell whether it was exported in
-full; other unsealed shard-hours are counted as `hours_not_yet_sealed`.
+full; other unsealed shard-hours are counted as `hours_not_yet_sealed`. A backfilled event is
+sealed only if its feed row landed after export, so for each shard-hour the warehouse check
+takes every backfilled event a late seal lists as sealed and tries each choice of the others
+that the seals' event counts allow. More than 4,096 choices are not searched: the shard-hour
+is counted as `seal_roots_undecided`, which does not fail.
 
 ## 5. The analysis model
 

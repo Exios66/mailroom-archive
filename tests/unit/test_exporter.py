@@ -10,7 +10,8 @@ from analysis_data import advance_ingest_clock, now_us, pin_ingest_clock, write_
 from fakes import FakeBlobs, FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
-from mailroom_archive.export.exporter import FEED_TTL_US, TTL_WARN_US, WATERMARK, Exporter
+from mailroom_archive.core.ids import event_id_us
+from mailroom_archive.export.exporter import FEED_TTL_US, TTL_WARN_US, Exporter, watermark_cursor
 from mailroom_archive.export.schema import EVENTS, META_DATASET, META_VERSION, SchemaDrift
 from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.export.warehouse import MANIFEST, Warehouse, WarehouseLocked, file_sha256
@@ -19,6 +20,7 @@ from mailroom_archive.seal.sealer import Sealer
 from mailroom_archive.verify.warehouse import SEAL_GRACE_US, verify_warehouse
 
 MIN = 60_000_000
+WM = watermark_cursor("parquet")
 
 
 @pytest.fixture(autouse=True)
@@ -60,7 +62,7 @@ async def test_exports_every_event_once_and_verifies(world):
     rows = table(root)
     assert rep.events_written == len(rows) == 36 and rep.backfilled == 0 and rep.ok
     assert {(r["doc_id"], r["seq"]) for r in rows} == {(f"doc-{i}", s) for i in range(6) for s in range(1, 7)}
-    assert int(feed.cursors[WATERMARK]) == t + 8 * MIN  # now minus the 2-minute settle
+    assert int(feed.cursors[WM]) == t + 8 * MIN  # now minus the 2-minute settle
     assert all(not r["feed_backfilled"] for r in rows)
     v = verify_warehouse(root)
     assert v.ok and v.events == 36 and v.documents == 6, failed(v)
@@ -134,6 +136,102 @@ async def test_row_backfilled_before_its_feed_row_appeared_still_verifies_agains
     assert coverage == [(True,)]
 
 
+async def test_a_row_that_lands_after_reconciliation_is_exported_before_its_seal(world):
+    """Regression (PR 5 review): a feed row that became visible after its hour was reconciled,
+    and was sealed before the seals were read, went out as a seal without its event."""
+    store, feed, blobs, root, t = world
+    late = [r for r in store.feed_rows if r.doc_id == "doc-5"]
+    at = bucket_end_us(late[0].bucket) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)  # the seal holds doc-5's rows
+    feed.hidden.update(r.event_id for r in late)  # not yet visible to the walk or reconcile
+    real = feed.seals_for_day
+
+    async def rows_land_now(day):
+        feed.hidden.clear()
+        return await real(day)
+
+    feed.seals_for_day = rows_land_now
+    rep = await exporter(store, feed, root, at, blobs).run_pass(since_us=t - HOUR_US)
+    v = verify_warehouse(root)
+    assert v.ok and v.events == 36 and v.seals == len(feed.seals), failed(v)
+    assert rep.ok and rep.seals_withheld == 0
+
+
+async def test_a_first_run_fills_the_hours_its_seals_cover(world):
+    """Regression (PR 5 review): a first run with --since exported the seals of the hours
+    before its window, whose quiet documents it never exported, so verify failed."""
+    store, feed, blobs, root, t = world
+    at = bucket_end_us(bucket_of_us(t)) + 8 * HOUR_US  # the hour is past the reconcile lookback
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    rep = await exporter(store, feed, root, at, blobs).run_pass(since_us=at - 10 * MIN)
+    v = verify_warehouse(root)
+    assert v.ok and v.events == 36 and v.seals == len(feed.seals), failed(v)
+    assert rep.ok and rep.seals_withheld == 0
+
+
+async def test_an_output_turned_on_later_replays_the_feed(world):
+    """Regression (PR 5 review): the outputs shared one watermark, so Iceberg turned on more
+    than six hours after Parquet never received the documents that had gone quiet."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    await exporter(store, feed, root, t + 8 * HOUR_US, blobs).run_pass()  # quiet hours pass
+    rep = await exporter(store, feed, root, t + 9 * HOUR_US, blobs, fmt="both").run_pass()
+    v = verify_warehouse(root, "iceberg")
+    assert v.ok and v.events == 36, failed(v)
+    assert rep.ok and rep.writes["parquet"] == 0 and rep.events_written == 36
+    assert rep.watermarks["iceberg"] == rep.watermarks["parquet"] == t + 9 * HOUR_US - 2 * MIN
+
+
+async def test_an_empty_timeline_under_a_head_fails_the_pass(world):
+    """Regression (PR 5 review): head_ahead compared only with the last row, so a timeline
+    with no rows at all under a head of 6 passed."""
+    store, feed, blobs, root, t = world
+    store.rows["doc-2"].clear()
+    rep = await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.head_ahead == 1 and not rep.ok
+
+
+def test_seal_cover_search_finds_the_one_backfilled_event_that_was_sealed():
+    """Regression (PR 5 review): with more than ten backfilled events only "all sealed" and
+    "none sealed" were tried, so one sealed event among eleven failed a consistent hour."""
+    import uuid
+
+    from mailroom_archive.core.hashing import sha256
+    from mailroom_archive.seal.model import Leaf
+    from mailroom_archive.verify.warehouse import _best_cover
+
+    def lf(i):
+        return Leaf(uuid.uuid1(), sha256(str(i).encode()))
+
+    fed, backfilled = [lf(i) for i in range(2)], [lf(100 + i) for i in range(11)]
+    hour = make_seal(
+        bucket="2026120614", shard=0, seal_no=0, leaves=[*fed, backfilled[4]], prev_seal=b"", sealed_at_ms=1
+    )
+    checks, undecided = _best_cover([hour], fed, backfilled, 0)
+    assert all(c.ok for c in checks) and not undecided
+    # a late seal names its events: those count as sealed without a search
+    late = make_seal(
+        bucket="2026120614",
+        shard=0,
+        seal_no=1,
+        leaves=backfilled[:3],
+        prev_seal=hour.seal_hash,
+        sealed_at_ms=2,
+    )
+    checks, undecided = _best_cover([hour, late], fed, backfilled, 0)
+    assert all(c.ok for c in checks) and not undecided
+    # too many choices to search: undecided, never a confirmed mismatch
+    many = [lf(200 + i) for i in range(30)]
+    half = make_seal(
+        bucket="2026120614", shard=0, seal_no=0, leaves=[*fed, *many[:15]], prev_seal=b"", sealed_at_ms=1
+    )
+    checks, undecided = _best_cover([half], fed, many, 0)
+    assert undecided and all(c.ok for c in checks)
+    # a count no choice can meet is still a failure
+    checks, undecided = _best_cover([hour], fed[:1], [], 0)
+    assert not all(c.ok for c in checks) and not undecided
+
+
 async def test_altered_feed_row_is_flagged_and_timeline_wins(world):
     store, feed, blobs, root, t = world
     victim = store.feed_rows[2]
@@ -162,8 +260,9 @@ async def test_spilled_payload_is_exported_from_the_blob_store(tmp_path):
     assert verify_warehouse(tmp_path).ok
 
 
-async def test_spilled_payload_missing_from_the_blob_store_fails_the_pass_and_verify(tmp_path):
-    """Regression (PR 5 review): the row was exported with a null payload and nothing failed."""
+async def test_an_event_whose_payload_is_missing_waits_for_it(tmp_path):
+    """Regression (PR 5 review): the row was exported with a null payload, the watermark moved
+    on, and a pass after the blob came back skipped the event as already exported."""
     store, blobs = FakeStore(), FakeBlobs()
     from analysis_data import doc_events
 
@@ -171,14 +270,26 @@ async def test_spilled_payload_missing_from_the_blob_store_fails_the_pass_and_ve
 
     pool = ShardPool(store, None, shards=2, retry_delays=(0, 0, 0), blobs=blobs)
     await pool.start()
-    ev = doc_events("big", 0)[0].model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
-    await pool.submit_batch([ev])
+    big, small = doc_events("big", 0)[:2]
+    big = big.model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
+    await pool.submit_batch([big, small])
     await pool.stop()
+    kept = dict(blobs.data)
     blobs.data.clear()  # the blob is gone by export time
     t = now_us()
-    rep = await exporter(store, FakeFeed(store), tmp_path, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
-    assert rep.payload_missing == 1 and not rep.ok
-    assert failed(verify_warehouse(tmp_path)) == {"payloads_present"}
+    feed = FakeFeed(store)
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    rep = await exporter(store, feed, tmp_path, at, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.payload_missing == 1 and not rep.ok and rep.events_written == 0
+    assert rep.seals_withheld == 1  # the document's shard-hour: its events are not there yet
+    held_at = min(event_id_us(r.event_id) for r in store.feed_rows)
+    assert int(feed.cursors[WM]) < held_at  # held: the next pass reads that hour again
+    blobs.data.update(kept)  # restored
+    rep = await exporter(store, feed, tmp_path, at + MIN, blobs).run_pass()
+    assert rep.ok and rep.events_written == 2 and rep.payload_missing == 0
+    v = verify_warehouse(tmp_path)
+    assert v.ok and v.events == 2 and v.seals == len(feed.seals), failed(v)
 
 
 @pytest.mark.parametrize("crash_at", ["after_new_file", "before_new_file"])
@@ -306,7 +417,7 @@ async def test_seals_wait_until_their_hour_is_exported(world):
 
 async def test_watermark_near_the_feed_ttl_is_flagged(world):
     store, feed, blobs, root, t = world
-    feed.cursors[WATERMARK] = str(t - TTL_WARN_US - HOUR_US)
+    feed.cursors[WM] = str(t - TTL_WARN_US - HOUR_US)
     rep = await exporter(store, feed, root, t, blobs).run_pass()
     assert rep.ttl_risk and not rep.ok
 
@@ -316,10 +427,10 @@ async def test_watermark_past_the_feed_ttl_is_held_not_advanced(world):
     moved the watermark over events whose feed rows were already gone."""
     store, feed, blobs, root, t = world
     stale = str(t - FEED_TTL_US - HOUR_US)
-    feed.cursors[WATERMARK] = stale
+    feed.cursors[WM] = stale
     rep = await exporter(store, feed, root, t, blobs).run_pass()
     assert rep.feed_expired and not rep.ok and rep.events_written == 0
-    assert feed.cursors[WATERMARK] == stale
+    assert feed.cursors[WM] == stale
 
 
 async def test_timeline_rows_missing_below_the_head_fail_the_pass(world):
