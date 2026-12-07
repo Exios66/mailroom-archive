@@ -71,6 +71,41 @@ def ordered(leaves: Iterable[Leaf]) -> list[Leaf]:
     return sorted(leaves, key=lambda leaf: event_order(leaf.event_id))
 
 
+def seal_to_record(s: Seal) -> dict:
+    """A seal as plain text and numbers: the warehouse's `seals` row, and the pending seal a
+    shard's head cursor carries."""
+    return {
+        "bucket": s.bucket,
+        "shard": s.shard,
+        "seal_no": s.seal_no,
+        "event_count": s.event_count,
+        "first_event": str(s.first_event) if s.first_event else None,
+        "last_event": str(s.last_event) if s.last_event else None,
+        "leaf_ids": [str(i) for i in s.leaf_ids],
+        "merkle_root": s.merkle_root.hex(),
+        "prev_seal": s.prev_seal.hex(),
+        "seal_hash": s.seal_hash.hex(),
+        "sealed_at_ms": s.sealed_at_ms,
+    }
+
+
+def seal_from_record(r: dict) -> Seal:
+    return Seal(
+        day=int(r["bucket"][:8]),
+        bucket=r["bucket"],
+        shard=r["shard"],
+        seal_no=r["seal_no"],
+        event_count=r["event_count"],
+        first_event=uuid.UUID(r["first_event"]) if r["first_event"] else None,
+        last_event=uuid.UUID(r["last_event"]) if r["last_event"] else None,
+        leaf_ids=tuple(uuid.UUID(i) for i in r["leaf_ids"]),
+        merkle_root=bytes.fromhex(r["merkle_root"]),
+        prev_seal=bytes.fromhex(r["prev_seal"]),
+        sealed_at_ms=r["sealed_at_ms"],
+        seal_hash=bytes.fromhex(r["seal_hash"]),
+    )
+
+
 def make_seal(
     *, bucket: str, shard: int, seal_no: int, leaves: Sequence[Leaf], prev_seal: bytes, sealed_at_ms: int
 ) -> Seal:

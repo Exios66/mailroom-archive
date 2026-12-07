@@ -1,6 +1,7 @@
 """The analysis layer against real Cassandra: feed windows, seals, and the full path from the
 shard writer through sealing and export to a warehouse that verifies on its own."""
 
+import dataclasses
 import secrets
 import uuid
 
@@ -15,7 +16,14 @@ from mailroom_archive.export.exporter import Exporter
 from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.seal.model import Leaf, make_seal
 from mailroom_archive.seal.sealer import Sealer, head_cursor
-from mailroom_archive.store.feed import FeedStore, SealExists, max_timeuuid, min_timeuuid
+from mailroom_archive.store.feed import (
+    FeedStore,
+    SealExists,
+    head_position,
+    head_seal,
+    max_timeuuid,
+    min_timeuuid,
+)
 from mailroom_archive.store.schema import apply_schema
 from mailroom_archive.store.timeline import TimelineStore
 from mailroom_archive.verify import verify_bucket
@@ -64,25 +72,29 @@ async def test_seal_and_chain_head_round_trip(ks_session, own_ks):
     s1 = make_seal(
         bucket="2026010100", shard=5, seal_no=1, leaves=leaves[2:], prev_seal=s0.seal_hash, sealed_at_ms=99
     )
-    await feed.write_seal(s0, head_cursor=head_cursor(5))
-    await feed.write_seal(s1, head_cursor=head_cursor(5))
+    await feed.write_seal(s0, head_cursor=head_cursor(5), expected=None)
+    await feed.write_seal(s1, head_cursor=head_cursor(5), expected=head_position(s0))
     assert await feed.seals_for_bucket("2026010100") == [s0, s1]  # every field, the hash included
     assert await feed.seals_for_day(20260101) == [s0, s1]
-    assert (await feed.get_cursor(head_cursor(5))).endswith(s1.seal_hash.hex())
+    assert head_seal(await feed.get_cursor(head_cursor(5))) == s1
 
 
-async def test_a_stored_seal_is_never_replaced(ks_session, own_ks):
-    """The seal insert is a lightweight transaction: a second writer of the key is refused."""
+async def test_a_seal_is_appended_only_from_the_head_its_writer_read(ks_session, own_ks):
+    """Both writes are lightweight transactions: a writer whose head has moved on is refused
+    before it writes, a stored seal is never replaced, and the same seal again is a no-op."""
     feed = FeedStore(ks_session, own_ks)
     first = make_seal(bucket="2026010101", shard=1, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=1)
-    other = make_seal(
-        bucket="2026010101", shard=1, seal_no=0, leaves=[], prev_seal=b"\x02" * 32, sealed_at_ms=2
-    )
-    await feed.write_seal(first, head_cursor=head_cursor(1))
+    rival = make_seal(bucket="2026010102", shard=1, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=2)
+    await feed.write_seal(first, head_cursor=head_cursor(1), expected=None)
+    with pytest.raises(SealExists):  # read the head before `first` was appended
+        await feed.write_seal(rival, head_cursor=head_cursor(1), expected=None)
+    assert await feed.seals_for_bucket("2026010102") == []  # refused before writing anything
+    assert head_seal(await feed.get_cursor(head_cursor(1))) == first
+    other = dataclasses.replace(first, sealed_at_ms=9)
     with pytest.raises(SealExists):
-        await feed.write_seal(other, head_cursor=head_cursor(1))
+        await feed.put_seal(other)
+    await feed.put_seal(first)  # an insert finished from the head cursor
     assert await feed.seals_for_bucket("2026010101") == [first]
-    assert (await feed.get_cursor(head_cursor(1))).endswith(first.seal_hash.hex())
 
 
 async def test_the_sealer_lease_admits_one_owner(ks_session, own_ks):

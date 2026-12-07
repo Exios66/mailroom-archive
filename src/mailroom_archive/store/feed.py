@@ -1,15 +1,21 @@
 """The ingest feed, seals and cursors as the sealer and exporter use them (spec §6.4, Q6).
 
 Reads one `events_by_time` partition (bucket, shard) at a time, so no query fans out across
-partitions or needs ALLOW FILTERING. A seal is written with a lightweight transaction
-(`IF NOT EXISTS`), so no seal is ever replaced, whoever writes the same key second; the
-sealer's per-shard chain head follows it as a plain cursor, a hint the sealer checks against
-the stored seals at the start of every pass. The sealer's lease (one pass per keyspace) is a
-row of `cursors` written only by lightweight transactions, with a TTL.
+partitions or needs ALLOW FILTERING.
+
+A seal is appended in two lightweight transactions. First the shard's head cursor moves from
+the head the writer read to the new seal (`IF position = ?`), carrying the whole seal: only
+one writer can move a head on from a given seal, so a writer that read a head someone has
+since moved (a pass whose lease lapsed while it was paused) is refused before it writes
+anything, and the chain cannot fork. Then the seal row is inserted (`IF NOT EXISTS`, never
+replaced). A crash between the two leaves the seal in the head cursor; the next pass inserts
+it from there, and an identical insert is a no-op. The head cursor and the sealer's lease
+(one pass per keyspace) are rows of `cursors` written only by lightweight transactions.
 """
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -17,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from cassandra.cluster import Session
 
 from ..core.ids import event_id_us
-from ..seal.model import Seal
+from ..seal.model import Seal, seal_from_record, seal_to_record
 from .cursors import CursorStore
 from .session import run
 
@@ -26,13 +32,18 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class SealExists(RuntimeError):
-    """A seal with this key is already stored: another sealer pass wrote it. Seals are never
-    replaced."""
+    """Another writer got there first: the shard's head moved on from the head this writer
+    read, or this key holds another seal. Seals are never replaced."""
 
 
 def head_position(seal: Seal) -> str:
-    """A shard's chain head as its cursor stores it: bucket, seal number, seal hash."""
-    return f"{seal.bucket}:{seal.seal_no}:{seal.seal_hash.hex()}"
+    """A shard's chain head as its cursor stores it: the whole seal, so a seal whose row
+    insert was cut short can be inserted from the cursor."""
+    return json.dumps(seal_to_record(seal), sort_keys=True, separators=(",", ":"))
+
+
+def head_seal(position: str) -> Seal:
+    return seal_from_record(json.loads(position))
 
 
 def _timeuuid(ticks: int, clock_seq: int, node: int) -> uuid.UUID:
@@ -128,6 +139,12 @@ class FeedStore:
             "IF NOT EXISTS"
         )
         self.cursors = CursorStore(session, keyspace)
+        self._head_first = p(
+            f"INSERT INTO {keyspace}.cursors (name, position, updated_at) VALUES (?, ?, ?) IF NOT EXISTS"
+        )
+        self._head_move = p(
+            f"UPDATE {keyspace}.cursors SET position = ?, updated_at = ? WHERE name = ? IF position = ?"
+        )
         self._lease_take = p(
             f"INSERT INTO {keyspace}.cursors (name, position, updated_at) VALUES (?, ?, ?) "
             "IF NOT EXISTS USING TTL ?"
@@ -161,9 +178,18 @@ class FeedStore:
     async def seals_for_day(self, day: int) -> list[Seal]:
         return [seal_from_row(r) for r in await run(self.s, self._seals_day, (day,))]
 
-    async def write_seal(self, seal: Seal, *, head_cursor: str) -> None:
-        """The seal, only if its key is free (raises SealExists otherwise), then its shard's
-        chain head."""
+    async def move_head(self, name: str, expected: str | None, position: str) -> bool:
+        """Move a shard's head cursor from `expected` (None: no cursor yet) to `position`, only
+        if it still holds `expected`."""
+        if expected is None:
+            rows = await run(self.s, self._head_first, (name, position, datetime.now(UTC)))
+        else:
+            rows = await run(self.s, self._head_move, (position, datetime.now(UTC), name, expected))
+        return bool(rows and rows[0]["[applied]"])
+
+    async def put_seal(self, seal: Seal) -> None:
+        """Insert the seal row unless its key is taken. The same seal again is a no-op (an
+        insert finished from the head cursor); another seal there raises SealExists."""
         rows = await run(
             self.s,
             self._put_seal,
@@ -182,9 +208,15 @@ class FeedStore:
                 dt_of_ms(seal.sealed_at_ms),
             ),
         )
-        if rows and not rows[0]["[applied]"]:
+        if rows and not rows[0]["[applied]"] and seal_from_row(rows[0]) != seal:
             raise SealExists(f"{seal.bucket}/{seal.shard}/{seal.seal_no}")
-        await self.cursors.put(head_cursor, head_position(seal))
+
+    async def write_seal(self, seal: Seal, *, head_cursor: str, expected: str | None) -> None:
+        """Append a seal to its shard's chain: move the head from `expected` to it, then insert
+        it. Raises SealExists, having written nothing, if the head no longer holds `expected`."""
+        if not await self.move_head(head_cursor, expected, head_position(seal)):
+            raise SealExists(f"{seal.bucket}/{seal.shard}/{seal.seal_no}: the shard's head moved")
+        await self.put_seal(seal)
 
     # the sealer's lease: one pass per keyspace
     async def acquire_lease(self, name: str, owner: str, ttl_s: int) -> bool:

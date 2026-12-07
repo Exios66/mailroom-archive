@@ -195,13 +195,19 @@ log₂(n) hashes. Leaves are ordered by timeuuid timestamp, then the uuid's byte
 count, first and last event, Merkle root, the previous seal's hash for that shard, and
 `seal_hash` over all of them (canonical JSON, `seal_version: s1`). Empty shard-hours are sealed
 too, so "nothing was written" is as provable as "these events were written". A seal is
-written with `IF NOT EXISTS`, so a stored seal is never replaced: a second writer of the same
-key is refused and reported (`conflicts`). The shard's chain head is a cursor written after
-the seal, and only a hint: each pass reads the stored seals from the cursor on, follows the
-chain to its real tip (repairing a cursor a crash left behind, `heads_repaired`), and refuses
-to seal a shard whose stored seals fork. One pass runs at a time: it holds a lease (a row of
-`cursors` written only by lightweight transactions, with a 10-minute TTL, renewed after each
-hour), and a pass that finds the lease taken does nothing and reports `busy`.
+appended in two lightweight transactions. First the shard's head cursor moves from the head
+the pass read to the new seal (`IF position = ?`), carrying the whole seal; then the seal row
+is inserted (`IF NOT EXISTS`). Only one writer can move a head on from a given seal, so a pass
+that read a head someone has since moved (one that outlived its lease while paused) is
+refused before it writes anything (`conflicts`), and the chain cannot fork. A crash between
+the two writes leaves the seal in the cursor, and the next pass inserts it from there
+(`heads_replayed`); a stored seal is never replaced. Each pass also checks every stored seal
+near the head: a shard where two seals name one predecessor is a fork and is never extended
+(`forks`), and seals stored past the cursor move it to the real head (`heads_repaired`). One
+pass runs at a time: it holds a lease (a row of `cursors` written only by lightweight
+transactions, with a 10-minute TTL, renewed after each hour), and a pass that finds the lease
+taken does nothing and reports `busy`. The lease saves duplicate work; the chain's safety
+rests on the head cursor alone.
 
 **Late seals.** The hour seal does not list its events (an hour can hold too many ids for one
 row), so the sealer finds late events by subset: rows written (Cassandra `WRITETIME`) after,
@@ -279,7 +285,8 @@ whose last stage change is older than that drops out of it; `documents` has ever
   on one machine, which is the deployment here.
 - **Compaction is in memory**, bounded at 512 MiB per hour.
 - **Single exporter and single sealer per keyspace**, enforced by a file lock for the exporter
-  (so exporters on two machines are not kept apart) and by a lease in Cassandra for the sealer.
+  (so exporters on two machines are not kept apart) and by a lease in Cassandra for the sealer,
+  whose appends are also fenced on each shard's head cursor.
 - **Privacy.** Exported payloads hold document content: the warehouse sits in the trust zone
   (§3) and belongs on an encrypted volume, like the blob store and the spool.
 

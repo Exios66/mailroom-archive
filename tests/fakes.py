@@ -201,14 +201,26 @@ class FakeFeed:
     async def seals_for_day(self, day):
         return [s for (b, _, _), s in sorted(self.seals.items()) if int(b[:8]) == day]
 
-    async def write_seal(self, seal, *, head_cursor):
-        from mailroom_archive.store.feed import SealExists, head_position
+    async def move_head(self, name, expected, position):
+        if self.cursors.get(name) != expected:  # IF position = ? (or IF NOT EXISTS)
+            return False
+        self.cursors[name] = position
+        return True
+
+    async def put_seal(self, seal):
+        from mailroom_archive.store.feed import SealExists
 
         key = (seal.bucket, seal.shard, seal.seal_no)
-        if key in self.seals:  # IF NOT EXISTS
+        if key in self.seals and self.seals[key] != seal:  # IF NOT EXISTS; the same seal is a no-op
             raise SealExists(str(key))
-        self.seals[key] = seal
-        self.cursors[head_cursor] = head_position(seal)
+        self.seals.setdefault(key, seal)
+
+    async def write_seal(self, seal, *, head_cursor, expected):
+        from mailroom_archive.store.feed import SealExists, head_position
+
+        if not await self.move_head(head_cursor, expected, head_position(seal)):
+            raise SealExists(f"{seal.bucket}/{seal.shard}/{seal.seal_no}: the shard's head moved")
+        await self.put_seal(seal)
 
     async def acquire_lease(self, name, owner, ttl_s):
         if self.leases.get(name) not in (None, owner):

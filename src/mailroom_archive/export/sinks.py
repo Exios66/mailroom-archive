@@ -22,7 +22,7 @@ import duckdb
 import pyarrow as pa
 
 from ..core.buckets import bucket_end_us, date_of, hour_of
-from ..seal.model import Seal
+from ..seal.model import Seal, seal_to_record
 from .schema import SEALS
 from .warehouse import Warehouse
 
@@ -43,22 +43,7 @@ class Sink(Protocol):
 
 def seal_rows(seals: list[Seal]) -> pa.Table:
     return pa.Table.from_pylist(
-        [
-            {
-                "bucket": s.bucket,
-                "shard": s.shard,
-                "seal_no": s.seal_no,
-                "event_count": s.event_count,
-                "first_event": str(s.first_event) if s.first_event else None,
-                "last_event": str(s.last_event) if s.last_event else None,
-                "leaf_ids": [str(i) for i in s.leaf_ids],
-                "merkle_root": s.merkle_root.hex(),
-                "prev_seal": s.prev_seal.hex(),
-                "seal_hash": s.seal_hash.hex(),
-                "sealed_at_ms": s.sealed_at_ms,
-            }
-            for s in sorted(seals, key=lambda s: (s.bucket, s.shard, s.seal_no))
-        ],
+        [seal_to_record(s) for s in sorted(seals, key=lambda s: (s.bucket, s.shard, s.seal_no))],
         schema=SEALS,
     )
 

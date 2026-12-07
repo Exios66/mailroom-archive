@@ -32,7 +32,6 @@ keyspace (the sink locks enforce it per warehouse root).
 from __future__ import annotations
 
 import time
-import uuid
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
@@ -425,19 +424,6 @@ class Exporter:
 
 def seal_from_parquet(r: dict):
     """A seals-dataset row back into a Seal (for verification from the warehouse)."""
-    from ..seal.model import Seal
+    from ..seal.model import seal_from_record
 
-    return Seal(
-        day=int(r["bucket"][:8]),
-        bucket=r["bucket"],
-        shard=r["shard"],
-        seal_no=r["seal_no"],
-        event_count=r["event_count"],
-        first_event=uuid.UUID(r["first_event"]) if r["first_event"] else None,
-        last_event=uuid.UUID(r["last_event"]) if r["last_event"] else None,
-        leaf_ids=tuple(uuid.UUID(i) for i in r["leaf_ids"]),
-        merkle_root=bytes.fromhex(r["merkle_root"]),
-        prev_seal=bytes.fromhex(r["prev_seal"]),
-        sealed_at_ms=r["sealed_at_ms"],
-        seal_hash=bytes.fromhex(r["seal_hash"]),
-    )
+    return seal_from_record(r)

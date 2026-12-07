@@ -18,7 +18,7 @@ from mailroom_archive.seal.model import (
     verify_shard_hour,
 )
 from mailroom_archive.seal.sealer import BUCKET_CURSOR, LEASE, Sealer, head_cursor
-from mailroom_archive.store.feed import FeedRow
+from mailroom_archive.store.feed import FeedRow, head_seal
 from mailroom_archive.verify import verify_bucket
 
 B = "2026120614"
@@ -200,12 +200,12 @@ async def test_crash_mid_hour_resumes_without_resealing(world):
     real = feed.write_seal
     calls = 0
 
-    async def dies_after_five(seal, *, head_cursor):
+    async def dies_after_five(seal, **kw):
         nonlocal calls
         if calls == 5:
             raise RuntimeError("crash")
         calls += 1
-        await real(seal, head_cursor=head_cursor)
+        await real(seal, **kw)
 
     feed.write_seal = dies_after_five
     with pytest.raises(RuntimeError):
@@ -231,7 +231,7 @@ async def test_event_visible_after_the_hour_seal_gets_a_late_seal(world):
     assert rep.late_seals == 1 and rep.ok
     s1 = feed.seals[(b, late.shard, 1)]
     assert s1.leaf_ids == (late.event_id,) and s1.prev_seal == feed.seals[(b, late.shard, 0)].seal_hash
-    assert feed.cursors[head_cursor(late.shard)].endswith(s1.seal_hash.hex())
+    assert head_seal(feed.cursors[head_cursor(late.shard)]) == s1
     assert (await verify_bucket(feed, b)).ok
 
 
@@ -276,18 +276,18 @@ async def test_hours_past_the_feed_ttl_are_reported_not_sealed():
     assert all(b not in rep.expired_buckets for b in rep.sealed_buckets)
 
 
-async def test_a_lost_head_cursor_is_repaired_from_the_stored_seals(world):
-    """Regression (PR 5 review): the chain head came only from the cursor, so a crash between a
-    seal and its cursor made the next seal fork the chain."""
+async def test_a_head_cursor_behind_the_stored_seals_is_moved_to_the_real_head(world):
+    """Regression (PR 5 review): the chain head came only from the cursor, so a seal stored
+    past its cursor (the order an earlier build wrote them in) made the next seal fork."""
     store, feed, t = world
     b = bucket_of_us(t)
     nxt = bucket_of_us(bucket_end_us(b))
     real = feed.write_seal
 
-    async def seal_then_crash(seal, *, head_cursor):
-        await real(seal, head_cursor=head_cursor)
-        if seal.shard == 2:  # the seal is stored, its cursor write is lost
-            feed.cursors.pop(head_cursor)
+    async def seal_then_crash(seal, **kw):
+        await real(seal, **kw)
+        if seal.shard == 2:  # the seal is stored, its cursor is not
+            feed.cursors.pop(kw["head_cursor"])
             raise RuntimeError("crash")
 
     feed.write_seal = seal_then_crash
@@ -354,3 +354,107 @@ async def test_the_sealer_refuses_to_extend_a_forked_chain(world):
     rep = await sealer(feed, bucket_end_us(nxt) + HOUR_US).run_pass()
     assert rep.forks == [0] and not rep.ok and (nxt, 0, 0) not in feed.seals
     assert feed.seals == before and feed.cursors[BUCKET_CURSOR] == b
+
+
+async def test_a_seal_cut_short_after_its_head_moved_is_inserted_from_the_cursor(world):
+    """The head cursor moves first and carries the seal: a crash before the seal row is
+    written loses nothing, and the next pass stores that very seal."""
+    store, feed, t = world
+    b = bucket_of_us(t)
+    nxt = bucket_of_us(bucket_end_us(b))
+    real = feed.put_seal
+
+    async def crash_on_shard_2(seal):
+        if seal.shard == 2:
+            raise RuntimeError("crash")
+        await real(seal)
+
+    feed.put_seal = crash_on_shard_2
+    with pytest.raises(RuntimeError):
+        await sealer(feed, bucket_end_us(b) + HOUR_US).run_pass(since_us=t)
+    feed.put_seal = real
+    pending = head_seal(feed.cursors[head_cursor(2)])
+    assert (b, 2, 0) not in feed.seals
+    rep = await sealer(feed, bucket_end_us(nxt) + HOUR_US).run_pass(since_us=t)
+    assert rep.ok and rep.heads_replayed == [2] and feed.seals[(b, 2, 0)] == pending
+    assert feed.seals[(nxt, 2, 0)].prev_seal == pending.seal_hash
+    assert (await verify_bucket(feed, b)).ok and (await verify_bucket(feed, nxt)).ok
+
+
+async def test_a_pass_that_outlived_its_lease_cannot_fork_the_chain(world):
+    """Regression (PR 5 review): a pass paused past its lease resumed and appended a seal
+    after a head another pass had already moved on from."""
+    store, feed, t = world
+    b = bucket_of_us(t)
+    at = bucket_end_us(b) + HOUR_US
+    stale = sealer(feed, at)
+    real = feed.read_feed
+    paused = False
+
+    async def pause_then_resume(bucket, shard, **kw):
+        nonlocal paused
+        if not paused:  # the stale pass has read its heads; its lease lapses while it is paused
+            paused = True
+            feed.leases.clear()
+            feed.read_feed = real
+            assert (await sealer(feed, at).run_pass(since_us=t)).ok
+        return await real(bucket, shard, **kw)
+
+    feed.read_feed = pause_then_resume
+    rep = await stale.run_pass(since_us=t)
+    assert rep.conflicts and not rep.ok
+    for shard in range(16):  # one seal per predecessor: no fork
+        prevs = [s.prev_seal for s in feed.seals.values() if s.shard == shard]
+        assert len(prevs) == len(set(prevs))
+    assert (await verify_bucket(feed, b)).ok
+
+
+async def test_a_fork_behind_the_head_cursor_is_refused(world):
+    """Regression (PR 5 review): only the seals past the cursor were checked, so a fork whose
+    other branch the cursor named went unseen."""
+    store, feed, t = world
+    b = bucket_of_us(t)
+    nxt = bucket_of_us(bucket_end_us(b))
+    await sealer(feed, bucket_end_us(b) + HOUR_US).run_pass(since_us=t)
+    h = feed.seals[(b, 0, 0)]
+    other = make_seal(bucket=b, shard=0, seal_no=1, leaves=[], prev_seal=h.prev_seal, sealed_at_ms=5)
+    feed.seals[(b, 0, 1)] = other  # a second seal naming the hour seal's predecessor
+    rep = await sealer(feed, bucket_end_us(nxt) + HOUR_US).run_pass()
+    assert rep.forks == [0] and not rep.ok and (nxt, 0, 0) not in feed.seals
+
+
+async def test_a_busy_call_leaves_the_running_pass_its_lease(world):
+    """Regression (PR 5 review): a second call on the same sealer replaced the owner of the
+    running pass's lease, so that pass lost its lease and stopped."""
+    import asyncio
+
+    store, feed, t = world
+    b = bucket_of_us(t)
+    s = sealer(feed, bucket_end_us(b) + 2 * HOUR_US)
+    real = feed.read_feed
+    gate, second = asyncio.Event(), None
+
+    async def wait_for_the_second_call(bucket, shard, **kw):
+        nonlocal second
+        if second is None:
+            second = await s.run_pass(since_us=t)
+            gate.set()
+        await gate.wait()
+        return await real(bucket, shard, **kw)
+
+    feed.read_feed = wait_for_the_second_call
+    rep = await s.run_pass(since_us=t)
+    assert second.busy and rep.ok and not rep.lease_lost and len(rep.sealed_buckets) == 2
+    assert LEASE not in feed.leases  # released by its holder
+
+
+async def test_a_head_cursor_in_the_earlier_format_is_read(world):
+    store, feed, t = world
+    b = bucket_of_us(t)
+    nxt = bucket_of_us(bucket_end_us(b))
+    await sealer(feed, bucket_end_us(b) + HOUR_US).run_pass(since_us=t)
+    s0 = feed.seals[(b, 0, 0)]
+    feed.cursors[head_cursor(0)] = f"{s0.bucket}:{s0.seal_no}:{s0.seal_hash.hex()}"
+    rep = await sealer(feed, bucket_end_us(nxt) + HOUR_US).run_pass()
+    assert rep.ok and feed.seals[(nxt, 0, 0)].prev_seal == s0.seal_hash
+    assert head_seal(feed.cursors[head_cursor(0)]).bucket != b  # rewritten in the new format
