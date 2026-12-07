@@ -12,8 +12,12 @@
 
 ```bash
 ARCHIVE_ENV=small ARCHIVE_MEM=1200m docker compose -p mailroom-archive -f ops/compose.yml --profile small up -d --wait
-uv run mailroom-archive schema apply --profile small
+uv run mailroom-archive schema migrate --profile small
 ```
+
+The schema is a set of numbered migrations recorded in the keyspace (`schema status` lists
+them; `serve` refuses a keyspace that lacks one). How they run and how to add one:
+[schema/README.md](../schema/README.md).
 
 Nodes join one at a time (Cassandra refuses concurrent bootstraps), so `small` and `full`
 take a couple of minutes to become healthy. Stop and remove everything, data included, with
