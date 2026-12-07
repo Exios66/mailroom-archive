@@ -68,8 +68,10 @@ checkpoint ownership/leases are not implemented. Replacing the source with a dif
 database requires a different name. Do not routinely reset cursors or change names:
 idempotency retention is 90 days, as in the foundation design.
 
-Each pass reads pages of at most 500 rows and closes each source snapshot before network
-work. Checkpoints advance after every event from a source row is durably acknowledged,
+Each pass reads pages of `--page-size` rows (default and maximum 500) and closes each
+source snapshot before network work. `--overlap-seconds` (default 600) sets how far behind a
+timestamp checkpoint the addenda and documents streams re-scan; both options apply alike in
+continuous and `--once` mode. Checkpoints advance after every event from a source row is durably acknowledged,
 including an API spool acknowledgement. HTTP/storage errors leave unacknowledged work for
 replay. Continuous mode retries HTTP, SQL/storage and migration interruptions on its polling
 loop; `--once` exits unsuccessfully on an error. Malformed JSON, inconsistent parent/document
@@ -80,9 +82,13 @@ continue; ordinary payload spilling over 16 KiB still happens in the archive wri
 Initial audit rows and judge attempts are retained alongside later addenda, including
 rescores and resumed attempts. Each observed catalog revision includes the original fields
 under `payload.catalog_snapshot`; updates sharing a timestamp are distinguished by content.
+An observation's identity is its content hash, `updated_at` included, so the follower relies
+on the pipeline bumping `updated_at` on every change, as its keyset cursor already does.
+An observation older than the document's current stage is kept in the history but does not
+move the current stage (design §6.5b).
 An unchanged stage observation is not a new transition, and fast intermediate states between
 polls can be missed. The source's timestamp representation must be consistent within each
-cursor column, as it is in the pipeline's SQLite writer. The ten minute overlap captures
+cursor column, as it is in the pipeline's SQLite writer. The overlap window captures
 late updates within that window; older backdated changes require an explicit reconciliation.
 
 The CLI currently supports SQLite only. Arrival linking, trace sink integration, exact

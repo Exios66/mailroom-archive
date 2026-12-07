@@ -68,6 +68,10 @@ def follow(
     name: str = typer.Option(..., help="Stable, unique identity for this pipeline database."),
     archive_url: str = typer.Option("http://127.0.0.1:8544", help="Running archive ingest API."),
     once: bool = typer.Option(False, help="Run one bounded pass and exit; otherwise poll every second."),
+    page_size: int = typer.Option(500, min=1, max=500, help="Source rows read per query (1 to 500)."),
+    overlap_seconds: int = typer.Option(
+        600, min=0, help="Seconds re-scanned behind timestamp checkpoints (addenda, documents)."
+    ),
 ) -> None:
     """Follow a mailroom SQLite database read-only; checkpoint in Cassandra."""
     import sqlite3
@@ -101,6 +105,8 @@ def follow(
                     ArchiveClient(client),
                     CursorStore(session, settings.keyspace),
                     name=name,
+                    page_size=page_size,
+                    overlap_seconds=overlap_seconds,
                 )
                 while True:
                     try:
