@@ -429,6 +429,8 @@ def analyze(
     import os
     import shutil
 
+    import duckdb
+
     from .analyze.views import QUERIES, SOURCES, connect, write_views
 
     if list_queries:
@@ -447,8 +449,11 @@ def analyze(
         raise typer.BadParameter("give --query or --sql, not both")
     if fmt not in ("table", "csv", "json"):
         raise typer.BadParameter("format must be table, csv or json")
-    if query and query.upper() not in QUERIES:
-        raise typer.BadParameter(f"unknown query {query}; try --list")
+    names = {name.upper(): name for name in QUERIES}  # A1b is not all upper case
+    if query:
+        if query.upper() not in names:
+            raise typer.BadParameter(f"unknown query {query}; try --list")
+        query = names[query.upper()]
     if (snapshot is not None or as_of) and src != "iceberg":
         raise typer.BadParameter("--snapshot and --as-of need --source iceberg")
     present = (
@@ -467,6 +472,19 @@ def analyze(
         con = connect(wh_root, src, **pin)
     except ValueError as e:
         raise typer.BadParameter(str(e)) from e
+    except FileNotFoundError as e:  # a catalog with no tables in it yet
+        typer.echo(f"{e}: run `mailroom-archive export` first", err=True)
+        raise typer.Exit(1) from None
+    installed = {
+        r[0] for r in con.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()
+    }
+    if "events" not in installed:  # views exist only for datasets with files
+        con.close()
+        typer.echo(
+            f"no exported events in the {src} output under {wh_root}: run `mailroom-archive export` first",
+            err=True,
+        )
+        raise typer.Exit(1)
     if not query and not sql:
         con.close()
         if exe := shutil.which("duckdb"):
@@ -474,7 +492,16 @@ def analyze(
         typer.echo(f"views: {views}\nopen them with: duckdb -init {views}")
         raise typer.Exit(0)
     try:
-        rel = con.sql(QUERIES[query.upper()][1] if query else sql)
+        try:
+            rel = con.sql(QUERIES[query][1] if query else sql)
+        except duckdb.CatalogException as e:  # for example a seals view before any hour is sealed
+            first = str(e).splitlines()[0]
+            typer.echo(f"{first}; views here: {', '.join(sorted(installed))}", err=True)
+            if "seal" in first:
+                typer.echo(
+                    "the seal views appear once `mailroom-archive seal` and `export` have run", err=True
+                )
+            raise typer.Exit(1) from None
         if fmt == "table":
             rel.show(max_rows=200, max_width=200)
         else:

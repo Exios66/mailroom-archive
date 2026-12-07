@@ -194,6 +194,11 @@ longer matches its seal: the sealer reports it and never re-seals.
 and `verify warehouse` against the Parquet files or an Iceberg snapshot. It checks each seal's
 hash, every root, coverage (an event no seal covers fails), seal numbering, that no seal
 names a shard outside the feed, and that each shard's seals form one chain with no fork.
+Because the sealer seals every shard of every closed hour, empty ones included, `verify
+warehouse` also fails a shard-hour that holds events but has no seal (`seals_overdue`) once
+the hour closed more than two hours ago and the warehouse holds a later hour. The newest
+exported hour is never required, since the warehouse cannot tell whether it was exported in
+full; other unsealed shard-hours are counted as `hours_not_yet_sealed`.
 
 ## 5. The analysis model
 

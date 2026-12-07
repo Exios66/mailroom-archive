@@ -134,6 +134,11 @@ Each pass prints a JSON report. A single run exits 1 when something needs attent
 `--every` the command keeps running and logs `archive_pass_failed` at error level instead, so
 alert on that log line, or run single passes from cron or a timer to alert on exit codes.
 
+`verify warehouse` expects the sealer to be running: a shard-hour with events and no seal
+fails (`seals_overdue`) once it closed more than two hours ago and a later hour is exported.
+Run `seal`, then `export`, to bring the seals in. `analyze` exits 1 with a message, not a
+traceback, until the first export holds events.
+
 The feed keeps 14 days. An exporter more than 13 days behind fails with `ttl_risk`; one more
 than 14 days behind (`feed_expired`) exports nothing and keeps its watermark, since events
 whose feed rows have expired would otherwise be skipped for good. To accept that gap, delete

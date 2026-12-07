@@ -11,6 +11,12 @@ Runs over either output: the plain Parquet files or one Iceberg snapshot.
   canonical bytes need Python: DuckDB's sha256 hashes strings, not our canonical form).
 - **seals:** each seal's hash recomputes; for every sealed (hour, feed shard), the Merkle roots
   recompute from the exported events; each shard's seals form one unforked chain.
+- **seals overdue:** the sealer seals every shard of every closed hour, empty ones included, and
+  the exporter copies an hour's seals once the hour is exported. So a shard-hour that holds
+  events but has no seal fails once the warehouse also holds a later hour (so this one was
+  exported in full) and the hour closed more than `SEAL_GRACE_US` ago. The newest exported hour
+  is never required: the warehouse cannot tell whether it was exported in full. A warehouse
+  with events and no seals at all fails this way too, unless all its events are in one hour.
 
 Events written from `doc_timeline` because their feed row was missing (`feed_backfilled`) are
 not covered by any seal by construction; they are counted, not failed.
@@ -19,6 +25,7 @@ not covered by any seal by construction; they are counted, not failed.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
@@ -27,6 +34,7 @@ import duckdb
 import pyarrow.parquet as pq
 from pydantic import BaseModel
 
+from ..core.buckets import HOUR_US, bucket_end_us
 from ..core.hashing import event_hash, sha256
 from ..export.exporter import seal_from_parquet
 from ..export.schema import DATASETS, file_identity, same_columns
@@ -36,6 +44,9 @@ from ..writer.shards import FEED_SHARDS
 
 MAX_LISTED = 20
 MAX_BACKFILL_CHOICES = 10
+# the sealer settles 10 minutes after an hour closes and may run hourly; the exporter copies
+# the seals on its next pass. An hour closed longer than this should have its seals here.
+SEAL_GRACE_US = 2 * HOUR_US
 
 
 class WarehouseCheck(BaseModel):
@@ -169,9 +180,12 @@ def _iceberg_files(root: Path, snapshot_id: int | None):
 
 
 def verify_warehouse(
-    root: Path, source: str = "parquet", *, snapshot_id: int | None = None
+    root: Path, source: str = "parquet", *, snapshot_id: int | None = None, now_us: int | None = None
 ) -> WarehouseReport:
+    """Verify one output. `now_us` (default: the wall clock) decides which hours are overdue
+    for a seal."""
     root = Path(root)
+    now = time.time_ns() // 1000 if now_us is None else now_us
     snap = None
     if source == "iceberg":
         checks, ev_files, seal_files, snap = _iceberg_files(root, snapshot_id)
@@ -293,13 +307,19 @@ def verify_warehouse(
         checks_ = _best_cover(ss, leaves.get((bucket, shard), []), maybe.get((bucket, shard), []), shard)
         seal_bad += [f"{bucket}/{shard}:{c.name}" for c in checks_ if not c.ok]
     sealed_hours = {b for b, _ in by_hour}
-    unsealed = sorted({f"{b}/{s}" for (b, s) in [*leaves, *maybe] if b not in sealed_hours})
+    # per shard: a sealed hour with one shard's seals missing leaves that shard's events unchecked
+    missing = {(b, s) for (b, s) in [*leaves, *maybe] if (b, s) not in by_hour}
+    newest = max((b for b, _ in [*leaves, *maybe]), default=None)
+    late = {(b, s) for (b, s) in missing if b != newest and bucket_end_us(b) + SEAL_GRACE_US <= now}
+    overdue = sorted(f"{b}/{s}" for (b, s) in late)
+    unsealed = sorted(f"{b}/{s}" for (b, s) in missing - late)
     chain: list[SealCheck] = verify_links(seals) if seals else []
     stray = [f"{s.bucket}/{s.shard}:{s.seal_no}" for s in seals if not 0 <= s.shard < FEED_SHARDS]
     checks += [
         _check("seal_shards", stray),
         _check("seal_roots", seal_bad),
         _check("seal_chain", [f"shard {c.shard}:{c.name}:{c.detail}" for c in chain if not c.ok]),
+        _check("seals_overdue", overdue),
         WarehouseCheck(
             name="hours_not_yet_sealed", ok=True, count=len(unsealed), examples=unsealed[:MAX_LISTED]
         ),

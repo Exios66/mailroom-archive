@@ -132,6 +132,12 @@ def pin_ingest_clock(monkeypatch) -> None:
     monkeypatch.setattr(sys.modules[__name__], "_pinned", state)
 
 
+def advance_ingest_clock(us: int) -> None:
+    """Move the pinned ingest clock forward, so the next ids are minted in a later hour."""
+    assert _pinned is not None, "pin_ingest_clock first"
+    _pinned["us"] += us
+
+
 def now_us() -> int:
     """The pinned ingest clock, just after the last id it minted; else the wall clock."""
     if _pinned is not None:

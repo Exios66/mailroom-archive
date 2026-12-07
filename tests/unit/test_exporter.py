@@ -6,7 +6,7 @@ import os
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from analysis_data import now_us, pin_ingest_clock, write_docs
+from analysis_data import advance_ingest_clock, now_us, pin_ingest_clock, write_docs
 from fakes import FakeBlobs, FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
@@ -16,7 +16,7 @@ from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.export.warehouse import MANIFEST, Warehouse, WarehouseLocked, file_sha256
 from mailroom_archive.seal.model import make_seal
 from mailroom_archive.seal.sealer import Sealer
-from mailroom_archive.verify.warehouse import verify_warehouse
+from mailroom_archive.verify.warehouse import SEAL_GRACE_US, verify_warehouse
 
 MIN = 60_000_000
 
@@ -454,3 +454,46 @@ def test_dedupe_keeps_the_row_that_came_from_the_feed():
     for rows in ([feed_row, timeline_row], [timeline_row, feed_row]):  # whichever part came first
         out = dedupe_sorted(pa.Table.from_pylist(rows, schema=EVENTS)).to_pylist()
         assert [(r["stage"], r["feed_backfilled"]) for r in out] == [("feed", False)]
+
+
+async def _two_hours(tmp_path, *, seal: bool):
+    """Traffic in two ingest hours, exported in full, sealed or not. Returns the warehouse root,
+    the feed and the end of the first (older) hour."""
+    store, blobs = FakeStore(), FakeBlobs()
+    await write_docs(store, 3, blobs=blobs, prefix="early")
+    first = bucket_of_us(now_us())
+    advance_ingest_clock(HOUR_US)
+    await write_docs(store, 3, blobs=blobs, prefix="later")
+    feed, at = FakeFeed(store), bucket_end_us(bucket_of_us(now_us())) + HOUR_US
+    if seal:
+        await Sealer(feed, clock=lambda: at).run_pass(since_us=bucket_end_us(first) - HOUR_US)
+    return store, feed, blobs, tmp_path / "wh", at, bucket_end_us(first)
+
+
+async def test_verify_fails_an_hour_exported_without_seals(tmp_path):
+    """Regression: a warehouse with events and no seals verified ok."""
+    store, feed, blobs, root, at, first_end = await _two_hours(tmp_path, seal=False)
+    await exporter(store, feed, root, at, blobs).run_pass(since_us=first_end - 2 * HOUR_US)
+    v = verify_warehouse(root, now_us=first_end + SEAL_GRACE_US)
+    assert failed(v) == {"seals_overdue"} and v.seals == 0
+    assert all(
+        e.startswith(bucket_of_us(first_end - 1)) for e in next(c for c in v.checks if not c.ok).examples
+    )
+    # inside the grace the sealer may simply not have run yet; the newest hour is never required
+    assert verify_warehouse(root, now_us=first_end + SEAL_GRACE_US - 1).ok
+
+
+async def test_verify_fails_a_sealed_hour_missing_one_shards_seal(tmp_path):
+    """Regression: with any shard of an hour sealed, the other shards' events went unchecked."""
+    store, feed, blobs, root, at, first_end = await _two_hours(tmp_path, seal=True)
+    hour = bucket_of_us(first_end - 1)
+    shard = next(s for (b, s, n) in sorted(feed.seals) if b == hour and feed.seals[(b, s, n)].event_count)
+    complete = tmp_path / "complete"
+    await exporter(store, feed, complete, at, blobs).run_pass(since_us=first_end - 2 * HOUR_US)
+    assert verify_warehouse(complete, now_us=at).ok
+    for key in [k for k in feed.seals if k[:2] == (hour, shard)]:
+        del feed.seals[key]
+    await exporter(store, feed, root, at, blobs).run_pass(since_us=first_end - 2 * HOUR_US)
+    v = verify_warehouse(root, now_us=at)
+    assert failed(v) == {"seals_overdue"}
+    assert next(c for c in v.checks if not c.ok).examples == [f"{hour}/{shard}"]

@@ -150,6 +150,49 @@ def test_cli_refuses_bad_input(tmp_path, root):
     assert runner.invoke(app, ["verify", "seal", "2026133099"]).exit_code == 2
 
 
+@pytest.mark.parametrize("name", ["A1b", "a1b", "A1B"])
+def test_cli_runs_a1b_in_any_case(root, name):
+    """Regression: the name was upper-cased before lookup, so A1b could never run."""
+    out = runner.invoke(app, ["analyze", "--root", str(root), "-q", name, "--format", "json"])
+    assert out.exit_code == 0, out.output
+    assert sum(r["arrivals"] for r in json.loads(out.stdout)) == 6  # one per document
+
+
+async def test_cli_empty_warehouse_is_a_clean_error(tmp_path):
+    """Regression: an export with nothing in it, or a catalog with no tables, raised a traceback."""
+    store = FakeStore()
+    t = now_us()
+    await Exporter(FakeFeed(store), store, make_sinks(tmp_path, "both"), clock=lambda: t).run_pass(
+        since_us=t - HOUR_US
+    )
+    bare = tmp_path / "bare"
+    (bare / "iceberg").mkdir(parents=True)
+    (bare / "iceberg" / "catalog.db").touch()
+    for where, source, args in [
+        (tmp_path, "parquet", ["-q", "A1"]),
+        (tmp_path, "iceberg", ["-q", "A1"]),
+        (tmp_path, "parquet", []),  # the shell, too
+        (bare, "iceberg", ["-q", "A1"]),
+    ]:
+        out = runner.invoke(app, ["analyze", "--root", str(where), "--source", source, *args])
+        assert out.exit_code == 1 and isinstance(out.exception, SystemExit), (source, out.output)
+        assert "mailroom-archive export" in out.output
+
+
+async def test_cli_names_a_missing_seal_view_cleanly(tmp_path):
+    """Regression: SQL over a view the warehouse does not have yet raised a traceback."""
+    store, blobs = FakeStore(), FakeBlobs()
+    await write_docs(store, 2, blobs=blobs)
+    t = now_us()
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Exporter(
+        FakeFeed(store), store, make_sinks(tmp_path, "both"), blobs=blobs, clock=lambda: at
+    ).run_pass(since_us=t - HOUR_US)
+    out = runner.invoke(app, ["analyze", "--root", str(tmp_path), "--sql", "SELECT * FROM seal_coverage"])
+    assert out.exit_code == 1 and isinstance(out.exception, SystemExit), out.output
+    assert "seal_coverage" in out.output and "mailroom-archive seal" in out.output
+
+
 def test_cli_verify_warehouse_exit_codes(root):
     out = runner.invoke(app, ["verify", "warehouse", "--root", str(root), "--json"])
     assert out.exit_code == 0 and json.loads(out.stdout)["ok"]
