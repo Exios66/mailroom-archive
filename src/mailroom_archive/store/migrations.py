@@ -230,6 +230,8 @@ def lint(statement: str) -> str | None:
         for verb, guard in (("ADD", "IF NOT EXISTS"), ("DROP", "IF EXISTS"), ("RENAME", "IF EXISTS")):
             if re.search(rf"\b{verb}\b", s) and not re.search(rf"\b{verb} {guard}\b", s):
                 return f"ALTER ... {verb} needs {verb} {guard}"
+        if not re.search(r"\b(ADD|DROP|RENAME|WITH)\b", s):
+            return "ALTER is re-runnable only as guarded ADD, DROP or RENAME, or as WITH options"
     return None
 
 
@@ -318,10 +320,10 @@ def migrate(
 
     store.bootstrap(boot)
     owner = owner or runner_id()
-    holder = store.acquire_lock(owner, LOCK_TTL_S)
-    if holder is not None:
-        raise MigrationError(f"another migration holds the lock ({holder}); retry once it finishes")
-    try:
+    try:  # inside the try: an acquire that times out may still have written our row
+        holder = store.acquire_lock(owner, LOCK_TTL_S)
+        if holder is not None:
+            raise MigrationError(f"another migration holds the lock ({holder}); retry once it finishes")
         p = plan(migrations, store.applied())  # read under the lock
         if p.errors:
             raise MigrationError("\n".join(p.errors))

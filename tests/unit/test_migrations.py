@@ -264,3 +264,28 @@ def test_wheel_config_packages_the_schema():
     force = cfg["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
     assert force["schema"] == "mailroom_archive/schema"
     assert mig._PACKAGED_SCHEMA.parent.name == "mailroom_archive"
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    ["ALTER TABLE ks.t ALTER v TYPE blob", "ALTER TABLE ks.t DROP COMPACT STORAGE"],
+    ids=["column-type", "compact-storage"],
+)
+def test_lint_refuses_alters_not_known_to_be_rerunnable(stmt):
+    """Regression (review): only guarded ADD/DROP/RENAME and option-only WITH alters can run twice."""
+    assert mig.lint(stmt) is not None
+
+
+def test_lock_written_by_a_failed_acquire_is_released(tmp_path):
+    """Regression (review): an acquire that times out after storing the row left it for the TTL."""
+    d = _schema(tmp_path, {"0001_a.cql": T1})
+
+    class TimesOutAfterWrite(FakeMigrationStore):
+        def acquire_lock(self, owner, ttl_s):
+            self.lock = owner
+            raise TimeoutError("write timeout after the row was stored")
+
+    store = TimesOutAfterWrite()
+    with pytest.raises(TimeoutError):
+        migrate(store, "ks", "single", schema_dir=d, owner="me")
+    assert store.lock is None and store.executed == []
