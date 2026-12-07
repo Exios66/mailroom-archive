@@ -23,7 +23,7 @@ numbers (§) refer to the archive design.
                      └─► Iceberg: archive.events, archive.seals (SQLite catalog)
                                    │
                                    ▼
-                     analyze (DuckDB views, A1–A8, time travel)
+                     analyze (DuckDB views, A1–A8 + A1b, time travel)
                      verify warehouse (no Cassandra needed)
 ```
 
@@ -251,14 +251,20 @@ whose last stage change is older than that drops out of it; `documents` has ever
 - Unit (no Cassandra): Merkle golden values and properties; seals, late seals, chains and
   tamper cases; the sealer across closed and open hours, crash resume, late events and
   altered rows; the exporter's re-runs, overlap, settle, backfill, late feed rows, altered feed
-  rows, spilled payloads, compaction, seals export, TTL guard, lock, schema drift, foreign
-  files, crash recovery and tampered files and rows; Iceberg parity, snapshots and watermarks,
-  time travel, compaction without delete files, drift, a sink added later; every view and
-  query over both sources; the command line and the seal API route.
+  rows, spilled payloads present and missing, compaction, seals export and its timing, the TTL
+  guard and the expired-feed hold, missing timeline rows, lock, schema drift, foreign files,
+  crash recovery (including a replacement interrupted on either side of its new file) and
+  tampered files and rows (including hash columns that are not hex); Iceberg parity,
+  snapshots and watermarks, time travel, compaction without delete files, drift, a sink added
+  later, a root that needs percent-encoding; every view and query over both sources, A3's
+  ordering and the coverage view with backfilled rows; the command line and the seal API route.
+- The analysis tests mint event ids from a pinned ingest clock (20 minutes into the previous
+  hour), so their results do not depend on the wall clock's minute.
 - Integration (Cassandra 5.0, `-m integration`): timeuuid window bounds against Cassandra's
   own ordering, the seal and chain-head round trip, and writer → sealer → exporter → both
   outputs verifying on their own.
-- Each guarded behaviour was mutated once and a test went red (10 of 10).
+- Each guarded behaviour was mutated once, or its test was run on the code before the fix,
+  and a test went red (24 of 24).
 
 ## 8. Not built yet
 
