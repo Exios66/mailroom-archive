@@ -11,6 +11,13 @@ from mailroom_archive.store.session import StoreUnavailable
 from mailroom_archive.store.timeline import IdemRecord, TimelineStore
 
 
+def _cql_us(stamp):
+    """A CQL `timestamp` keeps whole milliseconds; mirror that on read-back."""
+    if stamp is None:
+        return None
+    return int(stamp.timestamp() * 1000) * 1000
+
+
 class FakeStore:
     bucket_of = staticmethod(TimelineStore.bucket_of)
 
@@ -59,6 +66,7 @@ class FakeStore:
             doc_type=st.get("doc_type"),
             doc_subclass=st.get("doc_subclass"),
             stage=st.get("stage"),
+            stage_us=_cql_us(st.get("stage_at")),
             content_sha256=st.get("content_sha256"),
             channel=st.get("channel"),
             original_filename=st.get("original_filename"),
