@@ -1124,8 +1124,9 @@ docs/
   `node-down` scenario passes with zero lost acknowledged events; spool fills and drains;
   exporter output verified by DuckDB queries A1 to A8; `sim check` passes for `smoke`.
 - **End to end:** `e2e-smoke` against `local-mailroom-sandbox` in mock mode.
-- CI on GitHub Actions: unit and contract on every push; integration on the `single` profile
-  on every push and on `small` nightly.
+- No hosted CI for now (the GitHub Actions workflow was removed): before a merge, run
+  `ruff check`, the unit suite and the `single`-profile integration suite locally
+  (`docs/running.md`, "Tests") and quote the results in the pull request.
 
 ## 14. Decided and left to the builder
 
