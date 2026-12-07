@@ -29,5 +29,10 @@ curl -s localhost:8544/v1/verify/doc/doc-1 -H 'authorization: Bearer change-me-t
 
 Profiles, settings, the trust-zone requirements and the test suites are in
 [docs/running.md](docs/running.md). Schema changes are numbered migrations: [schema/README.md](schema/README.md).
+
+Analysis: an hourly Merkle sealer, an incremental exporter to Parquet and Apache Iceberg, and
+DuckDB views with standard queries. See
+[the analysis layer](docs/superpowers/specs/2026-12-07-archive-analysis-layer.md).
+
 The archive can also hold verified copies of Mailroom Dojo runs, behind a toggle that is off by
 default ([Dojo runs](docs/running.md#dojo-runs)).

@@ -16,6 +16,7 @@ from ..blobs import FsBlobStore
 from ..settings import Settings
 from ..spool import Spool
 from ..store.arrivals import ArrivalStore
+from ..store.feed import FeedStore
 from ..store.migrations import require_current
 from ..store.schema import CassandraMigrationStore
 from ..store.session import DRIVER_OUTAGES, StoreUnavailable, connect, quorum_probe
@@ -36,6 +37,7 @@ class Deps:
     blobs: Any
     session: Any | None = None
     ready: Callable[[], Awaitable[bool]] | None = None
+    feed: Any | None = None  # events_by_time and seals, for seal verification
 
 
 def cassandra_deps(settings: Settings) -> Deps:
@@ -69,6 +71,7 @@ def cassandra_deps(settings: Settings) -> Deps:
         blobs=blobs,
         session=session,
         ready=ready,
+        feed=FeedStore(session, settings.keyspace),
     )
 
 

@@ -18,6 +18,9 @@ dependencies = [
     "typer",
     "httpx",
     "uuid6",
+    "pyarrow>=26.0.1",
+    "duckdb>=2.0.1",
+    "pyiceberg[pyarrow,pyiceberg-core,sql-sqlite]>=0.12.0",
 ]
 
 [project.optional-dependencies]

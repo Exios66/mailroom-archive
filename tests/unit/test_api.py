@@ -245,3 +245,35 @@ def test_reused_ref_on_another_doc_is_409(client):
     w = auth("write")
     client.post("/v1/events", json=[evj("a", ref="K")], headers=w)
     assert client.post("/v1/events", json=[evj("b", ref="K")], headers=w).status_code == 409
+
+
+def test_verify_seal_endpoint(tmp_path):
+    """GET /v1/verify/seal/{bucket}: 503 without a feed store, 422 on a bad bucket, a failed
+    report (no hour seals yet) on an unsealed hour, behind the read token."""
+    import asyncio
+
+    from fakes import FakeFeed
+
+    from mailroom_archive.core.buckets import bucket_end_us, bucket_start_us
+    from mailroom_archive.seal.sealer import Sealer
+
+    with make_client(tmp_path, ShardPool(FakeStore(), None, shards=4, retry_delays=(0, 0, 0))) as c:
+        assert c.get("/v1/verify/seal/2026120614", headers=auth("read")).status_code == 503
+    store = FakeStore()
+    pool = ShardPool(store, None, shards=4, retry_delays=(0, 0, 0))
+    feed = FakeFeed(store)
+    settings = Settings(
+        token=TOKENS["write"], read_token=TOKENS["read"], data_dir=tmp_path, cassandra_hosts=[]
+    )
+    deps = Deps(store=store, pool=pool, arrivals=None, blobs=FsBlobStore(tmp_path / "b"), feed=feed)
+    with TestClient(create_app(settings, deps=deps)) as c:
+        c.post("/v1/events", json=[evj("doc-1")], headers=auth("write"))
+        bucket = store.feed_rows[0].bucket
+        assert c.get(f"/v1/verify/seal/{bucket}").status_code == 401
+        assert c.get("/v1/verify/seal/2026139999", headers=auth("read")).status_code == 422
+        r = c.get(f"/v1/verify/seal/{bucket}", headers=auth("read")).json()
+        assert not r["ok"] and r["checks"][0]["name"] == "hour_seal_present"
+        at = bucket_end_us(bucket) + 3_600_000_000
+        asyncio.run(Sealer(feed, clock=lambda: at).run_pass(since_us=bucket_start_us(bucket)))
+        r = c.get(f"/v1/verify/seal/{bucket}", headers=auth("read")).json()
+        assert r["ok"] and r["events"] == 1 and r["seals"] == 16

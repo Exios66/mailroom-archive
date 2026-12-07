@@ -40,6 +40,8 @@ All settings come from environment variables:
 | `MAILROOM_ARCHIVE_DATA_DIR` | `./data` | spool (`spool.db`) and blobs (`blobs/`) |
 | `MAILROOM_ARCHIVE_SHARDS` | `64` | writer shards |
 | `MAILROOM_ARCHIVE_QUEUE_SIZE` | `2000` | events per shard queue before 429 |
+| `MAILROOM_ARCHIVE_WAREHOUSE_DIR` | `./warehouse` | analysis warehouse; one folder per keyspace |
+| `MAILROOM_ARCHIVE_EXPORT_FORMAT` | `both` | `parquet`, `iceberg` or `both` |
 | `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED` | `false` | turns on the dojo run follower ([Dojo runs](#dojo-runs)) |
 | `MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` | unset | the `mailroom_record` store the follower reads (required when on) |
 | `MAILROOM_ARCHIVE_DOJO_POLL_SECONDS` | `30` | seconds between `dojo follow` passes |
@@ -113,6 +115,48 @@ and extracted fields. Run it only on machines you control, and:
 - turn on client-to-node and node-to-node TLS for anything beyond the `single` profile;
 - turn on Cassandra authentication (`PasswordAuthenticator`) and give the archive its own role;
 - keep both API tokens secret, since reads expose document contents too.
+
+## Seals, export and analysis
+
+Run the sealer and the exporter on a schedule (cron, a systemd timer or `--every`), one of
+each per keyspace, next to the API. A second sealer finds the first one's lease taken and
+skips its pass (`busy`, exit 1); the exporter's lock holds only on one machine:
+
+```bash
+uv run mailroom-archive seal --every 600              # seal closed hours, 10 minutes after they close
+uv run mailroom-archive export --every 300            # Parquet and Iceberg under warehouse/<keyspace>/
+uv run mailroom-archive analyze -q A2                 # a standard query; --list shows them all
+uv run mailroom-archive analyze --snapshots           # Iceberg snapshots, each with its export watermark
+uv run mailroom-archive verify warehouse              # files, chains, hashes and seals, no Cassandra needed
+uv run mailroom-archive verify seal 2026120714        # one hour's seals against the live feed
+```
+
+Each pass prints a JSON report. A single run exits 1 when something needs attention; with
+`--every` the command keeps running and logs `archive_pass_failed` at error level instead, so
+alert on that log line, or run single passes from cron or a timer to alert on exit codes.
+
+`verify warehouse` expects the sealer to be running: a shard-hour with events and no seal
+fails (`seals_overdue`) once it closed more than two hours ago and a later hour is exported.
+Run `seal`, then `export`, to bring the seals in. Hours older than the first sealed hour (a
+first export's backfilled history, or traffic from before the sealer ran) are only counted
+(`hours_before_seal_coverage`). `analyze` exits 1 with a message, not a
+traceback, until the first export holds events.
+
+The feed keeps 14 days. An exporter more than 13 days behind fails with `ttl_risk`; one more
+than 14 days behind (`feed_expired`) exports nothing and keeps its watermark, since events
+whose feed rows have expired would otherwise be skipped for good. To accept that gap, delete
+the cursor of every output more than 14 days behind; a pass stops while any output is, so with
+both outputs on that is usually both (`DELETE FROM <keyspace>.cursors WHERE name IN
+('exporter.events.parquet', 'exporter.events.iceberg')`). Then run `export --since <time>` from
+the oldest hour you still want; to recover one output alone, add `--format parquet` or
+`--format iceberg`. Documents touched since then are exported whole from their timelines; the
+others wait for the full `doc_timeline` reconcile, which is not built yet. Each output keeps
+its own cursor, so an output turned on later replays the 14 days the feed holds. An event
+whose spilled payload is missing from the blob store is never exported without it: the pass
+fails with `payload_missing` and the watermarks stay where that document was read until the
+blob is restored. The warehouse holds
+document content, so keep it on an encrypted volume like the blob store. Design, choices and
+limits: [the analysis layer](superpowers/specs/2026-12-07-archive-analysis-layer.md).
 
 ## Dojo runs
 
