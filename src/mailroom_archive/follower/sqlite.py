@@ -35,7 +35,12 @@ class Stream:
 
 LEGACY = Stream("legacy", "audit_log", ("rowid",), legacy=True)
 MIGRATED_LEGACY = Stream("legacy_migrated", "audit_log_legacy", ("rowid",), legacy=True)
-UNIFIED = Stream("audit_log", "audit_log", ("seq",))
+# Unified rows are paged by (timestamp, entry_id), never by seq: a pipeline's seq may count
+# within each document, and a seq keyset then skips rows at page edges and every document
+# that arrives after a checkpoint. The overlap re-scan covers rows committed late with an
+# earlier timestamp, as for addenda. The name differs from the old seq cursor's, so a
+# follower that kept one replays the table once; ingest acknowledges the repeats as duplicates.
+UNIFIED = Stream("audit_log_by_time", "audit_log", ("timestamp", "entry_id"))
 ADDENDA = Stream("audit_addenda", "audit_addenda", ("timestamp", "addendum_id"))
 DOCUMENTS = Stream("documents", "documents", ("updated_at", "doc_id"))
 

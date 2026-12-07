@@ -67,11 +67,11 @@ def unified(path):
         db.execute("INSERT INTO audit_meta VALUES ('migration', '{}')")
 
 
-def parent(path, identity="entry-1", doc="d", detail=None, seq=1):
+def parent(path, identity="entry-1", doc="d", detail=None, seq=1, timestamp=STAMP):
     with sqlite3.connect(path) as db:
         db.execute(
             "INSERT INTO audit_log VALUES (?, ?, 'm', 'archived', 'pipeline', ?, ?, ?, ?, '')",
-            (identity, doc, STAMP, json.dumps(detail or {}), seq, "11" * 32),
+            (identity, doc, timestamp, json.dumps(detail or {}), seq, "11" * 32),
         )
 
 
@@ -251,6 +251,55 @@ async def test_partial_delivery_does_not_checkpoint_parent(sql, target):
     assert verify_events("d", target[0].timeline_sync("d"), target[2]).ok
 
 
+def per_document_rows(path, docs, first=0):
+    """Unified rows whose seq counts within each document (1..3), as a sandbox audit_log has."""
+    for d in range(first, first + docs):
+        for seq in (1, 2, 3):
+            parent(
+                path,
+                identity=f"e-{d}-{seq}",
+                doc=f"doc-{d}",
+                seq=seq,
+                timestamp=f"2026-11-20 12:{d:02d}:0{seq}.000000",
+            )
+
+
+def followed(store):
+    return {json.loads(e.payload)["entry_id"] for doc in list(store.rows) for e in store.timeline_sync(doc)}
+
+
+async def test_unified_rows_with_per_document_seq_are_all_followed_across_pages(sql, target):
+    # Regression: the unified stream paged on seq alone, so rows sharing a seq with the
+    # last row of a page were skipped (210 of 242 rows on a sandbox export, page size 50).
+    unified(sql)
+    per_document_rows(sql, docs=5)
+    result = await follower(sql, target, page_size=2).poll_once()
+    assert result.rows == 15
+    assert len(followed(target[0])) == 15
+
+
+async def test_unified_rows_added_after_a_checkpoint_are_followed(sql, target):
+    # Regression: with seq per document, a checkpoint at seq 3 hid every later document.
+    unified(sql)
+    per_document_rows(sql, docs=2)
+    f = follower(sql, target)
+    assert (await f.poll_once()).rows == 6
+    per_document_rows(sql, docs=2, first=2)
+    await f.poll_once()
+    assert len(followed(target[0])) == 12
+
+
+async def test_unified_row_committed_late_with_an_earlier_timestamp_is_followed(sql, target):
+    # The time keyset relies on the overlap re-scan for rows that commit after a later one.
+    unified(sql)
+    parent(sql, identity="b", timestamp="2026-11-20 12:05:00.000000")
+    f = follower(sql, target)
+    await f.poll_once()
+    parent(sql, identity="a", timestamp="2026-11-20 12:04:00.000000")
+    await f.poll_once()
+    assert followed(target[0]) == {"a", "b"}
+
+
 async def test_checkpoint_failure_replays_identical_event(sql, target):
     parent(sql)
     cursors = MemoryCursors()
@@ -388,7 +437,7 @@ async def test_http_batch_limits_split_large_trace_without_checkpointing_early(s
         f = Follower(SQLiteSource(sql), ArchiveClient(client), cursors, name="pipeline-a")
         await f.poll_once()
     assert list(map(len, batches)) == [1000, 2]
-    assert json.loads(cursors.positions["follower:pipeline-a:audit_log"]) == 1
+    assert json.loads(cursors.positions["follower:pipeline-a:audit_log_by_time"]) == [STAMP, "entry-1"]
 
 
 async def test_http_byte_limit_and_single_oversized_event():
