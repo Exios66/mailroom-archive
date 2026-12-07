@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -11,7 +13,13 @@ import httpx
 from ..core.canonical import canonical_bytes
 from ..core.models import EventIn, WriteResult
 from .events import row_events
-from .sqlite import SQLiteSource, overlap_start
+from .sqlite import UNIFIED, Position, SQLiteSource, overlap_start
+
+# Ingest drops a repeat only while its idempotency row lives: 90 days
+# (schema/migrations/0001_baseline/60_idempotency.cql). A replay stays a day inside that.
+REPLAY_SAFE_SECONDS = 89 * 86400
+# The cursor the unified stream used while it paged by seq (before it paged by time).
+SEQ_CURSOR = "audit_log"
 
 MAX_EVENTS = 1000
 MAX_BYTES = 4 * 1024 * 1024
@@ -66,11 +74,32 @@ class Follower:
         name: str,
         page_size: int = 500,
         overlap_seconds: int = 600,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
         if not name.strip() or not 1 <= page_size <= 500 or overlap_seconds < 0:
             raise ValueError("name required, page_size must be 1..500, overlap_seconds must be nonnegative")
         self.source, self.archive, self.cursors = source, archive, cursors
         self.name, self.page_size, self.overlap_seconds = name, page_size, overlap_seconds
+        self.clock = clock
+
+    def _resume_point(self, end: Position) -> Position:
+        """Where a follower that saved a seq cursor starts the time-keyed unified stream.
+
+        Its seq position cannot be mapped to a time, and a full replay would archive rows
+        whose idempotency records expired as new history. So it replays only the rows that
+        ingest still recognises: those at most REPLAY_SAFE_SECONDS old. Rows a seq cursor
+        missed before that stay missed.
+        """
+        newest = datetime.fromisoformat(str(end[0]))  # type: ignore[index]
+        if newest.tzinfo is None:
+            newest = newest.replace(tzinfo=UTC)
+        window = REPLAY_SAFE_SECONDS - max(0, int((self.clock() - newest).total_seconds()))
+        # Shifted in the source's own timestamp format. The pass then re-scans the overlap
+        # behind it, so the start sits that far later: the re-scan begins at end - window,
+        # or at end itself when every row is older than ingest's memory (replay none).
+        start = overlap_start(end, max(window, 0) - self.overlap_seconds)
+        assert start is not None
+        return start
 
     async def poll_once(self) -> PollResult:
         result = PollResult()
@@ -88,6 +117,12 @@ class Follower:
             position = json.loads(saved) if saved is not None else None
             if isinstance(position, list):
                 position = tuple(position)
+            if (
+                position is None
+                and stream == UNIFIED
+                and await self.cursors.get(f"follower:{self.name}:{SEQ_CURSOR}") is not None
+            ):
+                position = self._resume_point(end)
             high = position
             after = overlap_start(position, self.overlap_seconds)
             while True:

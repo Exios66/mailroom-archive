@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -298,6 +299,40 @@ async def test_unified_row_committed_late_with_an_earlier_timestamp_is_followed(
     parent(sql, identity="a", timestamp="2026-11-20 12:04:00.000000")
     await f.poll_once()
     assert followed(target[0]) == {"a", "b"}
+
+
+NOW = datetime(2026, 12, 7, 9, 0, tzinfo=UTC)
+
+
+def stamp(days_ago):
+    return (NOW - timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
+async def test_old_seq_cursor_replays_only_rows_the_idempotency_table_still_holds(sql, target):
+    # Review finding on the cursor rename: a full replay re-archives rows whose 90-day
+    # idempotency records expired as new history. Only the last 89 days are replayed.
+    unified(sql)
+    parent(sql, identity="expired", doc="doc-a", timestamp=stamp(120))
+    parent(sql, identity="recent", doc="doc-b", timestamp=stamp(10))
+    cursors = MemoryCursors()
+    cursors.positions["follower:pipeline-a:audit_log"] = "1"
+    await follower(sql, target, cursors, clock=lambda: NOW).poll_once()
+    assert followed(target[0]) == {"recent"}
+
+
+async def test_old_seq_cursor_on_an_idle_source_replays_nothing_and_keeps_new_rows(sql, target):
+    # Every row is older than ingest's memory, so none is replayed (no overlap here, which
+    # would re-scan the newest ten minutes as every pass does), and rows written after the
+    # first pass are still followed.
+    unified(sql)
+    parent(sql, identity="expired", doc="doc-a", timestamp=stamp(120))
+    cursors = MemoryCursors()
+    cursors.positions["follower:pipeline-a:audit_log"] = "1"
+    f = follower(sql, target, cursors, clock=lambda: NOW, overlap_seconds=0)
+    await f.poll_once()
+    parent(sql, identity="new", doc="doc-b", timestamp=stamp(0))
+    await f.poll_once()
+    assert followed(target[0]) == {"new"}
 
 
 async def test_checkpoint_failure_replays_identical_event(sql, target):
