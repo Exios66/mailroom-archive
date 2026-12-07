@@ -571,6 +571,7 @@ async def test_recovery_adopts_unlisted_parts_keeps_missing_as_lost_and_clears_t
     assert rep.recovered["parquet"] == {
         "lost": 1,
         "adopted": 1,
+        "restored": 0,
         "temp_removed": 1,
         "foreign": 0,
         "replaced": 0,
@@ -583,6 +584,40 @@ async def test_recovery_adopts_unlisted_parts_keeps_missing_as_lost_and_clears_t
     # and a later pass, which finds nothing new to recover, still reports it
     await exporter(store, feed, root, t + 12 * MIN, blobs).run_pass()
     assert failed(verify_warehouse(root)) == {"files_present"}
+
+
+async def test_a_lost_file_comes_back_only_as_it_was(world):
+    """Regression (PR 5 review): any same-schema file at a lost path was adopted and the lost
+    record dropped, so verify no longer reported the change."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    rel = next(r for r in Warehouse(root).files("events"))
+    saved = (root / rel).read_bytes()
+    (root / rel).unlink()
+    assert Warehouse(root).recover()["lost"] == 1
+    rows = pq.read_table(pa.BufferReader(saved))
+    pq.write_table(rows.slice(0, 1), root / rel)  # another file, same schema, at that path
+    out = Warehouse(root).recover()
+    assert out["restored"] == out["adopted"] == 0 and out["foreign"] == 1
+    assert failed(verify_warehouse(root)) == {"files_present", "files_listed"}
+    (root / rel).write_bytes(saved)  # the original, back from a backup
+    assert Warehouse(root).recover()["restored"] == 1
+    assert verify_warehouse(root).ok
+
+
+def test_new_partition_directories_are_synced_into_their_parents(tmp_path, monkeypatch):
+    """Regression (PR 5 review): only the part's own directory was synced, so a power cut
+    could lose a new date or hour directory's entry while the manifest listed its part."""
+    import mailroom_archive.export.warehouse as wmod
+
+    synced: list[str] = []
+    real = wmod._fsync_dir
+    monkeypatch.setattr(wmod, "_fsync_dir", lambda p: (synced.append(str(p)), real(p)))
+    wh = Warehouse(tmp_path)
+    with wh.lock():
+        wh.write_part("events", {"date": "2026-12-07", "hour": "05"}, pa.Table.from_pylist([], schema=EVENTS))
+    for d in ("", "/events", "/events/date=2026-12-07"):  # each new directory's parent
+        assert str(tmp_path) + d in synced
 
 
 async def test_recovery_leaves_the_iceberg_output_alone(world):

@@ -55,6 +55,27 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def _make_dirs(d: Path) -> None:
+    """Create `d` and any missing parents, durably: each new directory's entry is synced in its
+    parent, so a power cut cannot leave a listed part under a directory that is gone."""
+    created = []
+    p = d
+    while not p.exists():
+        created.append(p)
+        p = p.parent
+    d.mkdir(parents=True, exist_ok=True)
+    for c in reversed(created):  # top down: a parent's entry is durable before its child's
+        _fsync_dir(c.parent)
+
+
+def _same_file(record: dict, path: Path) -> bool:
+    return (
+        path.stat().st_size == record["bytes"]
+        and pq.read_metadata(path).num_rows == record["rows"]
+        and file_sha256(path) == record["sha256"]
+    )
+
+
 def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -130,7 +151,15 @@ class Warehouse:
         """Settle what a crash left: finish or abandon an interrupted replacement, adopt
         complete files that were renamed into place but not yet listed, and remove temporary
         files. A listed file that is gone moves to the `lost` list."""
-        out = {"lost": 0, "adopted": 0, "temp_removed": 0, "foreign": 0, "replaced": 0, "abandoned": 0}
+        out = {
+            "lost": 0,
+            "adopted": 0,
+            "restored": 0,
+            "temp_removed": 0,
+            "foreign": 0,
+            "replaced": 0,
+            "abandoned": 0,
+        }
         for rel in list(self.manifest.get("replacing", {})):
             path = self.root / rel
             if path.exists():  # the new part landed: list it if need be, then retire the old ones
@@ -167,17 +196,25 @@ class Warehouse:
                     out["foreign"] += 1
                     continue
                 ident = file_identity(schema)
-                if (
+                if not (
                     ds in DATASETS
                     and ident == (ds, DATASETS[ds][1])
                     and same_columns(schema, DATASETS[ds][0])
                 ):
-                    self._list(rel, path, ds)
-                    self.manifest.get("lost", {}).pop(rel, None)  # it came back
-                    out["adopted"] += 1
-                else:
                     out["foreign"] += 1
-        if out["lost"] or out["adopted"] or out["replaced"] or out["abandoned"]:
+                    continue
+                was = self.manifest.get("lost", {}).get(rel)
+                if was is None:
+                    self._list(rel, path, ds)
+                    out["adopted"] += 1
+                elif _same_file(was, path):  # the lost file came back as it was
+                    self._list(rel, path, ds)
+                    del self.manifest["lost"][rel]
+                    out["restored"] += 1
+                else:  # another file at a lost path: keep the record, leave it for verify
+                    log.error("archive_warehouse_lost_file_differs", file=rel)
+                    out["foreign"] += 1
+        if out["lost"] or out["adopted"] or out["restored"] or out["replaced"] or out["abandoned"]:
             self._save()
         if any(out.values()):
             log.warning("archive_warehouse_recovered", **out)
@@ -204,7 +241,7 @@ class Warehouse:
             raise SchemaDrift(f"{dataset}: table does not match schema v{DATASETS[dataset][1]}")
         table = table.replace_schema_metadata(schema.metadata)
         d = self.root / partition_dir(dataset, partition)
-        d.mkdir(parents=True, exist_ok=True)
+        _make_dirs(d)
         name = rel.rsplit("/", 1)[1] if rel else f"part-{uuid.uuid4().hex}.parquet"
         tmp = d / f".{name}.tmp"
         pq.write_table(
