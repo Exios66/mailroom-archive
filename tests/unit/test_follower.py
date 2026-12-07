@@ -11,7 +11,7 @@ from mailroom_archive.api.app import Deps, create_app
 from mailroom_archive.core.kinds import Kind
 from mailroom_archive.follower.events import timestamp_us
 from mailroom_archive.follower.runner import ArchiveClient, Follower
-from mailroom_archive.follower.sqlite import SQLiteSource
+from mailroom_archive.follower.sqlite import DOCUMENTS, SQLiteSource, overlap_start
 from mailroom_archive.settings import Settings
 from mailroom_archive.verify import verify_events
 from mailroom_archive.writer.pool import ShardPool
@@ -466,3 +466,30 @@ async def test_catalog_follower_respects_archive_correction(sql, target):
     assert head.stage == "archived" and head.doc_type == "merger_agreement"
     assert payloads(target[0], Kind.conflict)[0]["pipeline_value"] == "contract"
     assert verify_events("d", target[0].timeline_sync("d"), target[2]).ok
+
+
+@pytest.mark.parametrize(
+    "stamp, cutoff",
+    [
+        ("2026-11-20 12:00:00", "2026-11-20 11:50:00"),
+        ("2026-11-20 12:00:00.123456", "2026-11-20 11:50:00.123456"),
+        ("2026-11-20T12:00:00.500Z", "2026-11-20T11:50:00.500Z"),
+        ("2026-11-20T12:00:00.123+02:00", "2026-11-20T11:50:00.123+02:00"),
+        ("2026-11-20T00:05:00Z", "2026-11-19T23:55:00Z"),
+    ],
+    ids=["seconds", "microseconds", "milliseconds-z", "milliseconds-offset", "day-boundary"],
+)
+def test_overlap_cutoff_keeps_the_source_timestamp_format(stamp, cutoff):
+    """Regression (PR 1 review): a reformatted cutoff sorts after a row exactly at the boundary."""
+    assert overlap_start((stamp, "d"), 600) == (cutoff, "")
+
+
+def test_overlap_rescan_includes_a_row_exactly_at_the_cutoff(sql):
+    with sqlite3.connect(sql) as db:
+        for doc, stamp in (("edge", "2026-11-20 11:50:00"), ("head", "2026-11-20 12:00:00")):
+            db.execute(
+                "INSERT INTO documents (doc_id, stage, updated_at) VALUES (?, 'review', ?)", (doc, stamp)
+            )
+    with SQLiteSource(sql).snapshot() as snap:
+        page = next(snap.pages(DOCUMENTS, ("2026-11-20 12:00:00", "head"), limit=10, overlap_seconds=600))
+    assert [row["doc_id"] for _, row in page] == ["edge", "head"]

@@ -8,6 +8,7 @@ the connection closes before any network work, so readers cannot pin a write loc
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -39,17 +40,22 @@ ADDENDA = Stream("audit_addenda", "audit_addenda", ("timestamp", "addendum_id"))
 DOCUMENTS = Stream("documents", "documents", ("updated_at", "doc_id"))
 
 
+_STAMP = re.compile(r"(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2})(\.\d+)?(.*)")
+
+
 def overlap_start(position: Position | None, seconds: int) -> Position | None:
     if not isinstance(position, tuple) or seconds == 0:
         return position
     stamp = position[0]
-    dt = datetime.fromisoformat(stamp) - timedelta(seconds=seconds)
-    # Preserve the upstream SQLite timestamp representation, including naive UTC,
-    # separator, precision and timezone. Keyset ordering uses that representation.
-    cutoff = dt.isoformat(sep=" " if " " in stamp else "T", timespec="microseconds")
-    if stamp.endswith("Z"):
-        cutoff = cutoff.removesuffix("+00:00") + "Z"
-    return cutoff, ""
+    match = _STAMP.fullmatch(stamp)
+    if match is None:  # not the pipeline's ISO form: a full-precision cutoff, as before
+        return (datetime.fromisoformat(stamp) - timedelta(seconds=seconds)).isoformat(), ""
+    day, sep, clock, fraction, zone = match.groups()
+    # Keyset comparison is on the upstream text, so the cutoff keeps its exact format:
+    # separator, fractional digits and zone suffix. Shifting whole seconds leaves the
+    # fraction and the fixed offset unchanged; only the date and clock are rewritten.
+    shifted = datetime.fromisoformat(f"{day}T{clock}") - timedelta(seconds=seconds)
+    return f"{shifted.isoformat(sep=sep, timespec='seconds')}{fraction or ''}{zone}", ""
 
 
 class SQLiteSource:
