@@ -107,7 +107,10 @@ class FakeStore:
         self, ev: StoredEvent, *, shard16: int, channel, doc_type, stage, sim_run_id
     ) -> None:
         self._maybe_fail("write_feed")
-        self.feed.append((shard16, ev))
+        self.feed.append((shard16, ev))  # every call, retries included
+        # a retry rewrites the same primary key (bucket, shard, event_id), as Cassandra upserts
+        key = (self.bucket_of(ev.event_id), shard16, ev.event_id)
+        self.feed_rows = [r for r in self.feed_rows if (r.bucket, r.shard, r.event_id) != key]
         self.feed_rows.append(
             FeedRow(
                 bucket=self.bucket_of(ev.event_id),
@@ -166,6 +169,7 @@ class FakeFeed:
         self.hidden: set = set()
         self.seals: dict[tuple[str, int, int], Seal] = {}
         self.cursors: dict[str, str] = {}
+        self.leases: dict[str, str] = {}  # name -> owner; a test deletes one to expire it
         self.dropped: set = set()
 
     @property
@@ -198,8 +202,26 @@ class FakeFeed:
         return [s for (b, _, _), s in sorted(self.seals.items()) if int(b[:8]) == day]
 
     async def write_seal(self, seal, *, head_cursor):
-        self.seals[(seal.bucket, seal.shard, seal.seal_no)] = seal
-        self.cursors[head_cursor] = f"{seal.bucket}:{seal.seal_no}:{seal.seal_hash.hex()}"
+        from mailroom_archive.store.feed import SealExists, head_position
+
+        key = (seal.bucket, seal.shard, seal.seal_no)
+        if key in self.seals:  # IF NOT EXISTS
+            raise SealExists(str(key))
+        self.seals[key] = seal
+        self.cursors[head_cursor] = head_position(seal)
+
+    async def acquire_lease(self, name, owner, ttl_s):
+        if self.leases.get(name) not in (None, owner):
+            return False
+        self.leases[name] = owner
+        return True
+
+    async def renew_lease(self, name, owner, ttl_s):
+        return self.leases.get(name) == owner
+
+    async def release_lease(self, name, owner):
+        if self.leases.get(name) == owner:
+            del self.leases[name]
 
     async def get_cursor(self, name):
         return self.cursors.get(name)

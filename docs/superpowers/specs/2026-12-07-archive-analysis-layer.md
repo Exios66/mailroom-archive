@@ -182,8 +182,14 @@ log₂(n) hashes. Leaves are ordered by timeuuid timestamp, then the uuid's byte
 **Hour seals.** For each of the 16 feed shards, an hour is sealed 10 minutes after it closes:
 count, first and last event, Merkle root, the previous seal's hash for that shard, and
 `seal_hash` over all of them (canonical JSON, `seal_version: s1`). Empty shard-hours are sealed
-too, so "nothing was written" is as provable as "these events were written". The seal and the
-shard's chain head (a cursor) are written in one logged batch.
+too, so "nothing was written" is as provable as "these events were written". A seal is
+written with `IF NOT EXISTS`, so a stored seal is never replaced: a second writer of the same
+key is refused and reported (`conflicts`). The shard's chain head is a cursor written after
+the seal, and only a hint: each pass reads the stored seals from the cursor on, follows the
+chain to its real tip (repairing a cursor a crash left behind, `heads_repaired`), and refuses
+to seal a shard whose stored seals fork. One pass runs at a time: it holds a lease (a row of
+`cursors` written only by lightweight transactions, with a 10-minute TTL, renewed after each
+hour), and a pass that finds the lease taken does nothing and reports `busy`.
 
 **Late seals.** The hour seal does not list its events (an hour can hold too many ids for one
 row), so the sealer finds late events by subset: rows written (Cassandra `WRITETIME`) after,
@@ -191,13 +197,16 @@ or up to a minute before, the hour seal's read, whose removal makes the rest rec
 hour seal's root and count. The rows written after the seal are tried first, at any count;
 only when they do not fit is every subset of the right size tried, and only while there are at
 most 4,096 of them. Those get a late seal (`seal_no` 1, 2, …) that lists their ids.
-Hours sealed in the last six hours are re-checked each pass. When no subset fits, the hour no
-longer matches its seal: the sealer reports it and never re-seals.
+Hours sealed in the last six hours are re-checked each pass. Rows an earlier late seal
+names must still match it before they are set aside. When no subset fits, the hour no longer
+matches its seal: the sealer reports it and never re-seals.
 
 **Verification** runs the same pure functions three ways: `verify seal` against the live feed,
 and `verify warehouse` against the Parquet files or an Iceberg snapshot. It checks each seal's
 hash, every root, coverage (an event no seal covers fails), seal numbering, that no seal
 names a shard outside the feed, and that each shard's seals form one chain with no fork.
+`verify seal` reads the seals of the day before, the hour's own day and the day after, since a
+late seal of 23:00 is chained after the next day's first seals.
 Because the sealer seals every shard of every closed hour, empty ones included, `verify
 warehouse` also fails a shard-hour that holds events but has no seal (`seals_overdue`) once
 the hour closed more than two hours ago and the warehouse holds a later hour. The newest
@@ -253,8 +262,8 @@ whose last stage change is older than that drops out of it; `documents` has ever
   `expire_snapshots` and an orphan sweep are follow-ups. The SQLite catalog serves one writer
   on one machine, which is the deployment here.
 - **Compaction is in memory**, bounded at 512 MiB per hour.
-- **Single exporter and single sealer per keyspace**, enforced by file locks for the exporter
-  and by convention for the sealer, as for the shard writer.
+- **Single exporter and single sealer per keyspace**, enforced by a file lock for the exporter
+  (so exporters on two machines are not kept apart) and by a lease in Cassandra for the sealer.
 - **Privacy.** Exported payloads hold document content: the warehouse sits in the trust zone
   (§3) and belongs on an encrypted volume, like the blob store and the spool.
 

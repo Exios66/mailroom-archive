@@ -9,8 +9,16 @@ from fakes import FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us, bucket_start_us
 from mailroom_archive.core.hashing import sha256
-from mailroom_archive.seal.model import Leaf, find_late, make_seal, verify_links, verify_shard_hour
-from mailroom_archive.seal.sealer import BUCKET_CURSOR, Sealer, head_cursor
+from mailroom_archive.seal.model import (
+    Leaf,
+    find_late,
+    make_seal,
+    verify_bucket_links,
+    verify_links,
+    verify_shard_hour,
+)
+from mailroom_archive.seal.sealer import BUCKET_CURSOR, LEASE, Sealer, head_cursor
+from mailroom_archive.store.feed import FeedRow
 from mailroom_archive.verify import verify_bucket
 
 B = "2026120614"
@@ -78,6 +86,18 @@ def test_find_late_reports_a_mismatch_instead_of_guessing():
     assert find_late(s0, [], ls[:3] + [leaf(7, wt=200)], since_us=0) is None  # one swapped
 
 
+def test_find_late_refuses_a_changed_or_deleted_late_sealed_row():
+    """Regression (PR 5 review): rows named by an earlier late seal were set aside unchecked."""
+    early = [leaf(i, wt=100) for i in range(3)]
+    s0 = make_seal(bucket=B, shard=0, seal_no=0, leaves=early, prev_seal=b"", sealed_at_ms=1)
+    first_late = leaf(9, wt=5_000)
+    s1 = make_seal(bucket=B, shard=0, seal_no=1, leaves=[first_late], prev_seal=s0.seal_hash, sealed_at_ms=2)
+    assert find_late(s0, [s1], early + [first_late], since_us=50) == []  # unchanged: nothing new
+    changed = dataclasses.replace(first_late, event_hash=b"\x00" * 32)
+    assert find_late(s0, [s1], early + [changed], since_us=50) is None
+    assert find_late(s0, [s1], early, since_us=50) is None  # the late-sealed row deleted
+
+
 def test_find_late_handles_many_late_rows_without_a_wide_search():
     """Regression (PR 5 review): more than 16 recent rows made every late seal a mismatch."""
     early = [leaf(i, wt=100) for i in range(5)]
@@ -101,6 +121,35 @@ def test_chain_links_detect_fork_and_orphan():
         bucket="2026120617", shard=0, seal_no=0, leaves=[], prev_seal=b"\x01" * 32, sealed_at_ms=4
     )
     assert "prev_link" in failed(verify_links([a, b, orphan]))
+
+
+async def test_a_late_seal_after_midnight_links_into_the_next_days_chain():
+    """Regression (PR 5 review): a 23:00 late seal follows the next day's seals, and verify read
+    only the day before and the hour's own day, so it saw a second chain root."""
+    eve, morning = "2026120623", "2026120700"
+    feed = FakeFeed(FakeStore())
+    late = leaf(1)
+    feed.store.feed_rows.append(
+        FeedRow(eve, 0, late.event_id, "d", 1, 0, "k", None, None, None, late.event_hash, None)
+    )
+    for shard in range(16):
+        s0 = make_seal(bucket=eve, shard=shard, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=1)
+        n0 = make_seal(
+            bucket=morning, shard=shard, seal_no=0, leaves=[], prev_seal=s0.seal_hash, sealed_at_ms=2
+        )
+        feed.seals[(eve, shard, 0)], feed.seals[(morning, shard, 0)] = s0, n0
+    s1 = make_seal(
+        bucket=eve,
+        shard=0,
+        seal_no=1,
+        leaves=[late],
+        prev_seal=feed.seals[(morning, 0, 0)].seal_hash,
+        sealed_at_ms=3,
+    )
+    feed.seals[(eve, 0, 1)] = s1
+    assert (await verify_bucket(feed, eve)).ok
+    orphan = dataclasses.replace(s1, prev_seal=b"\x01" * 32)
+    assert "prev_link" in failed(verify_bucket_links(list(feed.seals.values()) + [orphan], eve))
 
 
 # ---- the sealer --------------------------------------------------------------------------
@@ -225,3 +274,83 @@ async def test_hours_past_the_feed_ttl_are_reported_not_sealed():
     rep = await sealer(feed, t).run_pass(since_us=bucket_start_us(old))
     assert rep.expired_buckets and rep.expired_buckets[0] == old and not rep.ok
     assert all(b not in rep.expired_buckets for b in rep.sealed_buckets)
+
+
+async def test_a_lost_head_cursor_is_repaired_from_the_stored_seals(world):
+    """Regression (PR 5 review): the chain head came only from the cursor, so a crash between a
+    seal and its cursor made the next seal fork the chain."""
+    store, feed, t = world
+    b = bucket_of_us(t)
+    nxt = bucket_of_us(bucket_end_us(b))
+    real = feed.write_seal
+
+    async def seal_then_crash(seal, *, head_cursor):
+        await real(seal, head_cursor=head_cursor)
+        if seal.shard == 2:  # the seal is stored, its cursor write is lost
+            feed.cursors.pop(head_cursor)
+            raise RuntimeError("crash")
+
+    feed.write_seal = seal_then_crash
+    with pytest.raises(RuntimeError):
+        await sealer(feed, bucket_end_us(b) + HOUR_US).run_pass(since_us=t)
+    feed.write_seal = real
+    rep = await sealer(feed, bucket_end_us(nxt) + HOUR_US).run_pass(since_us=t)
+    assert rep.ok and rep.heads_repaired == [2] and rep.forks == []
+    assert feed.seals[(nxt, 2, 0)].prev_seal == feed.seals[(b, 2, 0)].seal_hash
+    assert (await verify_bucket(feed, b)).ok and (await verify_bucket(feed, nxt)).ok
+
+
+async def test_a_pass_does_nothing_while_another_holds_the_lease(world):
+    """Regression (PR 5 review): two passes could seal the same hours at once."""
+    store, feed, t = world
+    feed.leases[LEASE] = "another-pass"
+    rep = await sealer(feed, bucket_end_us(bucket_of_us(t)) + HOUR_US).run_pass(since_us=t)
+    assert rep.busy and not rep.ok and feed.seals == {} and BUCKET_CURSOR not in feed.cursors
+    assert feed.leases[LEASE] == "another-pass"  # never released by a pass that did not take it
+
+
+async def test_a_pass_stops_when_its_lease_lapses(world):
+    store, feed, t = world
+    b = bucket_of_us(t)
+
+    async def lapsed(name, owner, ttl_s):
+        return False
+
+    feed.renew_lease = lapsed
+    rep = await sealer(feed, bucket_end_us(b) + 2 * HOUR_US).run_pass(since_us=t)
+    assert rep.lease_lost and not rep.ok and rep.sealed_buckets == [b]  # stops after the first hour
+    assert feed.cursors[BUCKET_CURSOR] == b and LEASE not in feed.leases
+
+
+async def test_a_seal_written_first_by_another_writer_is_kept_and_reported(world):
+    """Regression (PR 5 review): a second writer replaced a stored seal."""
+    store, feed, t = world
+    b = bucket_of_us(t)
+    theirs = make_seal(bucket=b, shard=5, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=1)
+    real_read = feed.read_feed
+
+    async def race(bucket, shard, **kw):
+        if shard == 5:  # another writer fills the key between the check and the write
+            feed.seals[(b, 5, 0)] = theirs
+        return await real_read(bucket, shard, **kw)
+
+    feed.read_feed = race
+    rep = await sealer(feed, bucket_end_us(b) + HOUR_US).run_pass(since_us=t)
+    assert rep.conflicts == [f"{b}/5/0"] and not rep.ok
+    assert feed.seals[(b, 5, 0)] is theirs and BUCKET_CURSOR not in feed.cursors
+
+
+async def test_the_sealer_refuses_to_extend_a_forked_chain(world):
+    store, feed, t = world
+    b = bucket_of_us(t)
+    nxt = bucket_of_us(bucket_end_us(b))
+    await sealer(feed, bucket_end_us(b) + HOUR_US).run_pass(since_us=t)
+    head = feed.seals[(b, 0, 0)].seal_hash
+    for no in (1, 2):  # two seals naming one predecessor
+        feed.seals[(b, 0, no)] = make_seal(
+            bucket=b, shard=0, seal_no=no, leaves=[], prev_seal=head, sealed_at_ms=no
+        )
+    before = dict(feed.seals)
+    rep = await sealer(feed, bucket_end_us(nxt) + HOUR_US).run_pass()
+    assert rep.forks == [0] and not rep.ok and (nxt, 0, 0) not in feed.seals
+    assert feed.seals == before and feed.cursors[BUCKET_CURSOR] == b

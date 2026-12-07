@@ -218,3 +218,13 @@ async def test_older_stage_observation_is_kept_as_history_without_rewinding_stag
     finally:
         await cold.stop()
     assert fake_store.statics["d"]["stage"] == "archived"
+
+
+async def test_a_feed_write_retried_after_a_later_failure_is_one_feed_row(pool, fake_store):
+    """Regression (PR 5 review): the fake appended a second feed row on a retry, which
+    Cassandra never holds (same primary key), so seals and exports counted the event twice."""
+    fake_store.fail_next("add_to_matter")
+    r = (await pool.submit_batch([ev("d", "arrived", ref="a", matter_id="M")]))[0]
+    assert r.status == "written"
+    assert len(fake_store.feed) == 2  # the write ran twice
+    assert [row.seq for row in fake_store.feed_rows] == [1]  # and left one row

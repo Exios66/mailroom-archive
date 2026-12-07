@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from ..core.buckets import day_before, day_of
-from ..seal.model import Leaf, SealCheck, verify_links, verify_shard_hour
+from ..core.buckets import day_after, day_before, day_of
+from ..seal.model import Leaf, SealCheck, verify_bucket_links, verify_shard_hour
 from ..writer.shards import FEED_SHARDS
 
 
@@ -44,7 +44,7 @@ def to_report(bucket: str, checks: list[SealCheck], seals: int, events: int) -> 
 
 async def verify_bucket(feed, bucket: str, shards: int = FEED_SHARDS) -> SealVerifyReport:
     """Recompute every Merkle root of one hour from `events_by_time`, check each seal's hash,
-    full coverage, and that this hour's seals link into each shard's chain."""
+    full coverage, and that this hour's seals link into each shard's chain without a fork."""
     seals = await feed.seals_for_bucket(bucket)
     checks: list[SealCheck] = []
     events = 0
@@ -58,8 +58,10 @@ async def verify_bucket(feed, bucket: str, shards: int = FEED_SHARDS) -> SealVer
         events += len(rows)
         mine = [s for s in seals if s.shard == shard]
         checks += verify_shard_hour(mine, [Leaf(r.event_id, r.event_hash) for r in rows], shard=shard)
-    day = day_of(bucket)
-    nearby = await feed.seals_for_day(day_before(day)) + await feed.seals_for_day(day)
-    if seals:  # this day's and the previous day's seals: each shard must form one unforked chain
-        checks += verify_links(nearby)
+    if seals:  # the days around this hour: a late seal of 23:00 follows the next day's seals
+        day = day_of(bucket)
+        nearby = []
+        for d in (day_before(day), day, day_after(day)):
+            nearby += await feed.seals_for_day(d)
+        checks += verify_bucket_links(nearby, bucket)
     return to_report(bucket, checks, len(seals), events)

@@ -119,7 +119,8 @@ and extracted fields. Run it only on machines you control, and:
 ## Seals, export and analysis
 
 Run the sealer and the exporter on a schedule (cron, a systemd timer or `--every`), one of
-each per keyspace, next to the API:
+each per keyspace, next to the API. A second sealer finds the first one's lease taken and
+skips its pass (`busy`, exit 1); the exporter's lock holds only on one machine:
 
 ```bash
 uv run mailroom-archive seal --every 600              # seal closed hours, 10 minutes after they close

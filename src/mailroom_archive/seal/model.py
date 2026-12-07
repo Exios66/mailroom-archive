@@ -182,10 +182,16 @@ def find_late(
     the seal are tried first (the usual case, at any count); otherwise every subset of the right
     size is tried, while there are at most `max_combinations` of them. Returns that subset
     (possibly empty), or None when no subset works: the shard-hour no longer matches its seal.
+    Each earlier late seal must still match its own rows before they are set aside, so a
+    changed or deleted late-sealed row is a mismatch, never silently skipped.
     """
     from itertools import combinations
     from math import comb
 
+    by_id = {leaf.event_id: leaf for leaf in leaves}
+    for s in late:
+        if any(i not in by_id for i in s.leaf_ids) or not root_matches(s, [by_id[i] for i in s.leaf_ids]):
+            return None
     covered_late = {i for s in late for i in s.leaf_ids}
     rest = [leaf for leaf in leaves if leaf.event_id not in covered_late]
     extra = len(rest) - seal0.event_count
@@ -208,6 +214,33 @@ def find_late(
         if fits({leaf.event_id for leaf in combo}):
             return list(combo)
     return None
+
+
+def verify_bucket_links(seals: Sequence[Seal], bucket: str) -> list[SealCheck]:
+    """Chain links of one hour's seals, read against the seals around it.
+
+    `seals` holds the hour's seals and the seals near it in time (the days before and after:
+    a late seal of 23:00 is chained after the next day's first seals). No two seals of a shard
+    may share a predecessor, and each of this hour's seals must name another seal of the set,
+    unless it is its shard's earliest seal there (its predecessor lies outside the window).
+    Seals of other hours are only context: their own links are checked when their hour is."""
+    out: list[SealCheck] = []
+    by_shard: dict[int, list[Seal]] = {}
+    for s in seals:
+        by_shard.setdefault(s.shard, []).append(s)
+    for shard, ss in sorted(by_shard.items()):
+        ordered_ss = sorted(ss, key=lambda x: (x.sealed_at_ms, x.bucket, x.seal_no))
+        hashes = {s.seal_hash for s in ss}
+        seen_prev: dict[bytes, Seal] = {}
+        for i, s in enumerate(ordered_ss):
+            if s.prev_seal in seen_prev:
+                out.append(SealCheck("no_fork", False, shard, s.seal_no, f"{s.bucket} shares a predecessor"))
+            seen_prev[s.prev_seal] = s
+            if s.bucket == bucket and i > 0 and s.prev_seal not in hashes:
+                out.append(SealCheck("prev_link", False, shard, s.seal_no, "does not link into the chain"))
+    if not out:
+        out.append(SealCheck("seal_chain", True, -1))
+    return out
 
 
 def verify_links(seals: Sequence[Seal]) -> list[SealCheck]:

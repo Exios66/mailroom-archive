@@ -1,8 +1,11 @@
 """The ingest feed, seals and cursors as the sealer and exporter use them (spec §6.4, Q6).
 
 Reads one `events_by_time` partition (bucket, shard) at a time, so no query fans out across
-partitions or needs ALLOW FILTERING. A seal and the sealer's per-shard chain head are written
-in one logged batch, so a crash can never leave a seal whose successor links to a stale head.
+partitions or needs ALLOW FILTERING. A seal is written with a lightweight transaction
+(`IF NOT EXISTS`), so no seal is ever replaced, whoever writes the same key second; the
+sealer's per-shard chain head follows it as a plain cursor, a hint the sealer checks against
+the stored seals at the start of every pass. The sealer's lease (one pass per keyspace) is a
+row of `cursors` written only by lightweight transactions, with a TTL.
 """
 
 from __future__ import annotations
@@ -12,7 +15,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from cassandra.cluster import Session
-from cassandra.query import BatchStatement, BatchType
 
 from ..core.ids import event_id_us
 from ..seal.model import Seal
@@ -21,6 +23,16 @@ from .session import run
 
 _UUID_EPOCH_OFFSET = 0x01B21DD213814000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class SealExists(RuntimeError):
+    """A seal with this key is already stored: another sealer pass wrote it. Seals are never
+    replaced."""
+
+
+def head_position(seal: Seal) -> str:
+    """A shard's chain head as its cursor stores it: bucket, seal number, seal hash."""
+    return f"{seal.bucket}:{seal.seal_no}:{seal.seal_hash.hex()}"
 
 
 def _timeuuid(ticks: int, clock_seq: int, node: int) -> uuid.UUID:
@@ -112,11 +124,19 @@ class FeedStore:
         self._seals_bucket = p(f"SELECT {_SEAL_COLS} FROM {keyspace}.seals WHERE day = ? AND bucket = ?")
         self._seals_day = p(f"SELECT {_SEAL_COLS} FROM {keyspace}.seals WHERE day = ?")
         self._put_seal = p(
-            f"INSERT INTO {keyspace}.seals ({_SEAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            f"INSERT INTO {keyspace}.seals ({_SEAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "IF NOT EXISTS"
         )
         self.cursors = CursorStore(session, keyspace)
-        # the seal batch writes its shard's chain head in the same statement group
-        self._put_cursor = p(f"INSERT INTO {keyspace}.cursors (name, position, updated_at) VALUES (?, ?, ?)")
+        self._lease_take = p(
+            f"INSERT INTO {keyspace}.cursors (name, position, updated_at) VALUES (?, ?, ?) "
+            "IF NOT EXISTS USING TTL ?"
+        )
+        self._lease_renew = p(
+            f"UPDATE {keyspace}.cursors USING TTL ? SET position = ?, updated_at = ? "
+            "WHERE name = ? IF position = ?"
+        )
+        self._lease_drop = p(f"DELETE FROM {keyspace}.cursors WHERE name = ? IF position = ?")
 
     # Q6, bounded on both sides by ingest time (inclusive, microseconds)
     async def read_feed(
@@ -142,10 +162,10 @@ class FeedStore:
         return [seal_from_row(r) for r in await run(self.s, self._seals_day, (day,))]
 
     async def write_seal(self, seal: Seal, *, head_cursor: str) -> None:
-        """The seal and its shard's chain head, atomically (logged batch)."""
-        now = datetime.now(UTC)
-        b = BatchStatement(batch_type=BatchType.LOGGED)
-        b.add(
+        """The seal, only if its key is free (raises SealExists otherwise), then its shard's
+        chain head."""
+        rows = await run(
+            self.s,
             self._put_seal,
             (
                 seal.day,
@@ -162,8 +182,21 @@ class FeedStore:
                 dt_of_ms(seal.sealed_at_ms),
             ),
         )
-        b.add(self._put_cursor, (head_cursor, f"{seal.bucket}:{seal.seal_no}:{seal.seal_hash.hex()}", now))
-        await run(self.s, b)
+        if rows and not rows[0]["[applied]"]:
+            raise SealExists(f"{seal.bucket}/{seal.shard}/{seal.seal_no}")
+        await self.cursors.put(head_cursor, head_position(seal))
+
+    # the sealer's lease: one pass per keyspace
+    async def acquire_lease(self, name: str, owner: str, ttl_s: int) -> bool:
+        rows = await run(self.s, self._lease_take, (name, owner, datetime.now(UTC), ttl_s))
+        return bool(rows and rows[0]["[applied]"])
+
+    async def renew_lease(self, name: str, owner: str, ttl_s: int) -> bool:
+        rows = await run(self.s, self._lease_renew, (ttl_s, owner, datetime.now(UTC), name, owner))
+        return bool(rows and rows[0]["[applied]"])
+
+    async def release_lease(self, name: str, owner: str) -> None:
+        await run(self.s, self._lease_drop, (name, owner))
 
     async def get_cursor(self, name: str) -> str | None:
         return await self.cursors.get(name)

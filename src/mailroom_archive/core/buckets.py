@@ -69,6 +69,11 @@ def day_before(day: int) -> int:
     return int(d.strftime("%Y%m%d"))
 
 
+def day_after(day: int) -> int:
+    d = datetime.strptime(str(day), "%Y%m%d") + timedelta(days=1)
+    return int(d.strftime("%Y%m%d"))
+
+
 def event_order(event_id: uuid.UUID) -> tuple[int, bytes]:
     """The one ordering of events inside a bucket: timeuuid timestamp, then the uuid's bytes.
 
