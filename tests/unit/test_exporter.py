@@ -11,7 +11,7 @@ from fakes import FakeBlobs, FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
 from mailroom_archive.export.exporter import FEED_TTL_US, TTL_WARN_US, WATERMARK, Exporter
-from mailroom_archive.export.schema import EVENTS, SchemaDrift
+from mailroom_archive.export.schema import EVENTS, META_DATASET, META_VERSION, SchemaDrift
 from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.export.warehouse import MANIFEST, Warehouse, WarehouseLocked, file_sha256
 from mailroom_archive.seal.model import make_seal
@@ -220,19 +220,36 @@ async def test_replacement_interrupted_by_a_crash_counts_every_row_once(world, m
     assert v.ok and v.events == 54, failed(v)
 
 
-async def test_verify_reports_a_hash_column_that_is_not_hex(world):
-    """Regression (PR 5 review): bytes.fromhex raised and stopped the whole verification."""
-    store, feed, blobs, root, t = world
-    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+def rewrite_first_row(root, **change):
+    """Change the first row of an events file and re-list the file, as a writer would: only
+    the data checks can catch it."""
     m = json.loads((root / MANIFEST).read_text())
     rel = next(r for r in m["files"] if r.startswith("events/"))
     rows = pq.ParquetFile(root / rel).read().to_pylist()
-    rows[0]["payload_sha256"] = "not-hex"
+    rows[0].update(change)
     pq.write_table(pa.Table.from_pylist(rows, schema=EVENTS), root / rel)
     m["files"][rel]["sha256"] = file_sha256(root / rel)
     m["files"][rel]["bytes"] = (root / rel).stat().st_size
     (root / MANIFEST).write_text(json.dumps(m))
+    return rows[0]
+
+
+async def test_verify_reports_a_hash_column_that_is_not_hex(world):
+    """Regression (PR 5 review): bytes.fromhex raised and stopped the whole verification."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    rewrite_first_row(root, payload_sha256="not-hex")
     assert {"payload_hash", "event_hash"} <= failed(verify_warehouse(root))
+
+
+async def test_verify_fails_an_inline_payload_that_is_missing(world):
+    """Regression (PR 5 review): a null payload with no payload_ref skipped the payload check,
+    so the recorded digest vouched for content the warehouse does not hold."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    row = rewrite_first_row(root, payload=None)
+    assert row["payload_ref"] is None
+    assert failed(verify_warehouse(root)) == {"payloads_present"}
 
 
 async def test_parts_of_a_closed_hour_are_compacted(world):
@@ -497,3 +514,18 @@ async def test_verify_fails_a_sealed_hour_missing_one_shards_seal(tmp_path):
     v = verify_warehouse(root, now_us=at)
     assert failed(v) == {"seals_overdue"}
     assert next(c for c in v.checks if not c.ok).examples == [f"{hour}/{shard}"]
+
+
+async def test_a_file_with_a_damaged_schema_version_is_foreign_not_a_crash(world):
+    """Regression (PR 5 review): int() on a non-integer schema version raised, so one such file
+    stopped every export pass and verify."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    rel = next(r for r in json.loads((root / MANIFEST).read_text())["files"] if r.startswith("events/"))
+    stray = (root / rel).with_name("part-stray.parquet")
+    damaged = pq.ParquetFile(root / rel).read().replace_schema_metadata(
+        {META_DATASET: b"events", META_VERSION: b"1.0"}
+    )
+    pq.write_table(damaged, stray)
+    assert Warehouse(root).recover()["foreign"] == 1
+    assert failed(verify_warehouse(root)) == {"files_listed"}

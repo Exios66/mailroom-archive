@@ -255,8 +255,10 @@ def verify_warehouse(
                     gaps.append(f"{doc}#{seq}")
                 if ph != prev_hash:
                     links.append(f"{doc}#{seq}")
-                if payload is None and pref is not None:
-                    payload_gone.append(f"{doc}#{seq}")  # spilled, and the blob was not there to export
+                if payload is None:
+                    # spilled with its blob missing at export, or dropped: nothing to hash, so
+                    # the recorded digest would otherwise go unchecked
+                    payload_gone.append(f"{doc}#{seq}")
                 elif payload is not None and sha256(payload.encode("utf-8")).hex() != psha:
                     payload_bad.append(f"{doc}#{seq}")
                 try:

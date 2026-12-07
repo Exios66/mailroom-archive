@@ -230,9 +230,12 @@ whose last stage change is older than that drops out of it; `documents` has ever
   backfilled row (no feed row), all four come from the document's current state.
 - **`documents` is derived from `events`**, not from the daily `documents_current` snapshot of
   §8.1, which needs a full scan of `doc_timeline` and is not built yet.
-- **A lost feed write for a document that never changes again** is caught by reconciliation
-  within six hours. Older gaps need a full reconcile of `doc_timeline.head_seq` against the
-  warehouse (a token-range scan), not built yet.
+- **A delayed feed row** (one that becomes visible after its window) is exported by
+  reconciliation if it appears within six hours. **A lost feed write for a document that never
+  changes again** is not found at all, at any age: the export and reconciliation both pick
+  documents from visible feed rows, and that document has none. Finding it needs a full
+  reconcile of `doc_timeline.head_seq` against the warehouse (a token-range scan), not built
+  yet.
 - **Late seals beyond six hours** are not written automatically; `verify` reports those events
   as unsealed.
 - **Seals prove the feed, not the timeline.** An event whose feed row was lost is exported

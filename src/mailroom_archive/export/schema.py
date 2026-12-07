@@ -91,7 +91,11 @@ def file_identity(schema: pa.Schema) -> tuple[str | None, int | None]:
     md = schema.metadata or {}
     ds = md.get(META_DATASET)
     ver = md.get(META_VERSION)
-    return (ds.decode() if ds else None, int(ver) if ver else None)
+    try:  # a foreign or damaged file: no identity, so it matches no dataset (never a crash)
+        version = int(ver) if ver else None
+    except ValueError:
+        version = None
+    return (ds.decode("utf-8", errors="replace") if ds else None, version)
 
 
 def same_columns(a: pa.Schema, b: pa.Schema) -> bool:

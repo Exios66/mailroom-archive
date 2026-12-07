@@ -104,11 +104,31 @@ def test_a3_takes_the_newest_observation_not_the_last_written():
         "('d1', 2, 'review', now() - INTERVAL 2 HOUR, 'contract', current_date), "
         "('d1', 3, 'archived', now() - INTERVAL 3 HOUR, 'contract', current_date), "  # replayed, older
         "('d2', 2, 'review', now() - INTERVAL 2 HOUR, 'contract', current_date), "
-        "('d2', 3, 'processing', now() - INTERVAL 2 HOUR, 'contract', current_date)"  # same instant
+        "('d2', 3, 'processing', now() - INTERVAL 2 HOUR, 'contract', current_date), "  # same instant
+        # within one millisecond, whole milliseconds compare equal: the later seq wins, not the
+        # later microsecond
+        "('d3', 2, 'review', TIMESTAMP '2026-01-01 12:00:00.000900', 'contract', current_date), "
+        "('d3', 3, 'processing', TIMESTAMP '2026-01-01 12:00:00.000100', 'contract', current_date)"
         ") AS t(doc_id, seq, to_stage, occurred_at, doc_type, date)"
     )
     stuck = {r[0]: r[2] for r in con.execute(QUERIES["A3"][1]).fetchall()}
-    assert stuck == {"d1": "review", "d2": "processing"}  # on an equal instant, the later seq wins
+    assert stuck == {"d1": "review", "d2": "processing", "d3": "processing"}
+
+
+def test_a4_ignores_arrivals_without_a_content_hash():
+    """Regression (PR 5 review): arrivals with no content_sha256 grouped as one NULL "duplicate"."""
+    import duckdb
+
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE events AS SELECT * FROM (VALUES "
+        "('a', 'arrived', '{\"content_sha256\": \"x\"}', 'upload', now()), "
+        "('b', 'arrived', '{\"content_sha256\": \"x\"}', 'gmail', now()), "
+        "('c', 'arrived', '{}', 'upload', now()), "
+        "('d', 'arrived', '{}', 'upload', now())"
+        ") AS t(doc_id, kind, payload, channel, occurred_at)"
+    )
+    assert [(r[0], r[1]) for r in con.execute(QUERIES["A4"][1]).fetchall()] == [("x", 2)]
 
 
 def test_views_only_name_datasets_that_exist(tmp_path):
@@ -191,6 +211,42 @@ async def test_cli_names_a_missing_seal_view_cleanly(tmp_path):
     out = runner.invoke(app, ["analyze", "--root", str(tmp_path), "--sql", "SELECT * FROM seal_coverage"])
     assert out.exit_code == 1 and isinstance(out.exception, SystemExit), out.output
     assert "seal_coverage" in out.output and "mailroom-archive seal" in out.output
+
+
+def test_cli_refuses_conflicting_snapshot_selectors(root):
+    """Regression (PR 5 review): --as-of was ignored beside --snapshot, and --source all
+    compared the current Iceberg table, not the snapshot it was asked to verify."""
+    out = runner.invoke(
+        app,
+        ["analyze", "--root", str(root), "--source", "iceberg", "--snapshot", "1", "--as-of", "2026-01-01"],
+    )
+    assert out.exit_code == 2 and "not both" in out.output
+    out = runner.invoke(app, ["verify", "warehouse", "--root", str(root), "--snapshot", "1"])
+    assert out.exit_code == 2 and "--source iceberg" in out.output
+
+
+def test_repeated_passes_survive_a_store_outage(monkeypatch):
+    """Regression (PR 5 review): a StoreUnavailable from one pass ended `seal --every`."""
+    import mailroom_archive.cli as cli
+    from mailroom_archive.store.session import StoreUnavailable
+
+    class Done(Exception):
+        pass
+
+    calls = []
+
+    async def one():
+        calls.append(1)
+        if len(calls) == 1:
+            raise StoreUnavailable("down")
+        raise Done
+
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    with pytest.raises(Done):  # the second pass ran
+        cli._loop(one, every=1.0)
+    calls.clear()
+    with pytest.raises(StoreUnavailable):  # a single pass still fails
+        cli._loop(one, every=None)
 
 
 def test_cli_verify_warehouse_exit_codes(root):

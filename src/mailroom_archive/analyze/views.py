@@ -193,11 +193,12 @@ ORDER BY t.doc_type, t.outcome""",
         "documents stuck: latest stage not terminal, older than 1 hour, changed in the last 30 days",
         """
 WITH latest AS (
-    -- design 6.5b: the newest observation wins (whole milliseconds), then the later seq
+    -- design 6.5b: the newest observation wins (whole milliseconds), then the later seq.
+    -- epoch_ms rounds to the nearest millisecond; integer division truncates, as the rule needs
     SELECT doc_id,
-           arg_max(to_stage, (epoch_ms(occurred_at), seq))    AS stage,
-           arg_max(occurred_at, (epoch_ms(occurred_at), seq)) AS stage_at,
-           arg_max(doc_type, seq)                             AS doc_type
+           arg_max(to_stage, (epoch_us(occurred_at) // 1000, seq))    AS stage,
+           arg_max(occurred_at, (epoch_us(occurred_at) // 1000, seq)) AS stage_at,
+           arg_max(doc_type, seq)                                     AS doc_type
     FROM stage_changes
     WHERE date >= current_date - 30
     GROUP BY doc_id
@@ -217,6 +218,7 @@ SELECT payload ->> '$.content_sha256' AS content_sha256,
        min(occurred_at) AS first_seen, max(occurred_at) AS last_seen
 FROM events
 WHERE kind = 'arrived'
+  AND payload ->> '$.content_sha256' IS NOT NULL  -- no hash says nothing about the bytes
 GROUP BY 1
 HAVING count(*) > 1
 ORDER BY arrivals DESC

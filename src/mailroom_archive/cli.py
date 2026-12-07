@@ -247,12 +247,22 @@ def _since_us(since: str | None) -> int | None:
 
 def _loop(make_pass, every: float | None) -> None:
     """Run one pass and exit 1 if it was not ok; or, with `every`, run one pass every `every`
-    seconds until stopped. A loop does not exit on a failed pass (the next one may repair it):
-    it logs `archive_pass_failed` at error level, for log-based alerting."""
+    seconds until stopped. A loop does not exit on a failed pass or a store outage (the next
+    pass may repair it): it logs `archive_pass_failed` at error level, for log-based alerting."""
     import time
 
+    from .store.session import StoreUnavailable
+
     while True:
-        rep = asyncio.run(make_pass())
+        try:
+            rep = asyncio.run(make_pass())
+        except StoreUnavailable as exc:
+            if every is None:
+                raise
+            # a store outage: the next pass may find it back, as the follower's loop does
+            structlog.get_logger().error("archive_pass_failed", error=type(exc).__name__)
+            time.sleep(every)
+            continue
         typer.echo(json.dumps(rep.to_dict() if hasattr(rep, "to_dict") else rep, default=str))
         if every is None:
             raise typer.Exit(0 if rep.ok else 1)
@@ -309,6 +319,8 @@ def verify_warehouse_cmd(
         "iceberg": (wh_root / "iceberg" / "catalog.db").exists(),
     }
     if source == "all":
+        if snapshot is not None:  # the agreement check reads both outputs as they are now
+            raise typer.BadParameter("--snapshot goes with --source iceberg, not all")
         todo = [k for k, v in has.items() if v]
     elif source in has:
         todo = [source]
@@ -456,6 +468,8 @@ def analyze(
         query = names[query.upper()]
     if (snapshot is not None or as_of) and src != "iceberg":
         raise typer.BadParameter("--snapshot and --as-of need --source iceberg")
+    if snapshot is not None and as_of:
+        raise typer.BadParameter("give --snapshot or --as-of, not both")
     present = (
         (wh_root / "events").exists() if src == "parquet" else (wh_root / "iceberg" / "catalog.db").exists()
     )
