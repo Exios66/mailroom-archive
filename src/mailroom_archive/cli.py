@@ -329,7 +329,12 @@ def verify_warehouse_cmd(
     if not todo or not all(has[k] for k in todo):
         typer.echo(f"nothing exported under {wh_root} for {source}", err=True)
         raise typer.Exit(1)
-    reports = [verify_warehouse(wh_root, k, snapshot_id=snapshot if k == "iceberg" else None) for k in todo]
+    try:
+        reports = [
+            verify_warehouse(wh_root, k, snapshot_id=snapshot if k == "iceberg" else None) for k in todo
+        ]
+    except ValueError as e:  # an unknown snapshot, or the empty half of a compaction
+        raise typer.BadParameter(str(e), param_hint="--snapshot") from e
     # compare the two outputs only when each verified on its own (a damaged file is already a failure)
     agree = sources_agree(wh_root) if len(todo) == 2 and all(r.ok for r in reports) else None
     ok = all(r.ok for r in reports) and (agree is None or agree.ok)
@@ -536,13 +541,15 @@ def analyze(
 def _list_snapshots(root: Path) -> None:
     from datetime import UTC, datetime
 
-    from .export.iceberg import WATERMARK_PROP, open_tables
+    from .export.iceberg import WATERMARK_PROP, is_compaction_half, open_tables
 
     events, _ = open_tables(root, create=False)
     if events is None:
         typer.echo(f"no Iceberg tables under {root}", err=True)
         raise typer.Exit(1)
     for snap in events.snapshots():
+        if is_compaction_half(snap):  # its append half follows, with the hour's rows
+            continue
         props = snap.summary.additional_properties if snap.summary else {}
         when = datetime.fromtimestamp(snap.timestamp_ms / 1000, tz=UTC).isoformat()
         op = snap.summary.operation.value if snap.summary else ""

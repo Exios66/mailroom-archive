@@ -11,7 +11,10 @@ Every export chunk is one append, so one Iceberg snapshot: readers see all of a 
 or none. Each snapshot records the export watermark it brought the table to
 (`mailroom.export.watermark_us`), which makes `analyze --snapshot` a precise "as exported at".
 Compaction is one copy-on-write `overwrite` of a closed hour, so the table never needs delete
-files and every snapshot's data is plain Parquet that any reader can scan.
+files and every snapshot's data is plain Parquet that any reader can scan. pyiceberg commits an
+overwrite as two snapshots, a delete and then an append, so the delete one is a state the table
+never meant to show (the hour empty): `resolve_snapshot` never selects it, and the snapshot
+list hides it.
 
 The schema version is a table property (`mailroom.schema_version`); a table written with
 another version is refused, as for the Parquet manifest.
@@ -71,7 +74,10 @@ def open_tables(root: Path, *, create: bool):
 
     cat = catalog(root)
     try:
-        return cat.load_table(f"{NAMESPACE}.events"), cat.load_table(f"{NAMESPACE}.seals")
+        # seals first: an exporter writes events, then the seals that go with them, so a reader
+        # that loads seals before events never pairs an events snapshot with seals newer than it
+        seals = cat.load_table(f"{NAMESPACE}.seals")
+        return cat.load_table(f"{NAMESPACE}.events"), seals
     except NoSuchTableError:
         if not create:
             return None, None
@@ -97,6 +103,50 @@ def local_path(uri: str) -> str:
     from urllib.parse import urlparse
 
     return urlparse(uri).path if uri.startswith("file:") else uri
+
+
+COMPACTED_PROP = "mailroom.compacted"
+
+
+def is_compaction_half(snap) -> bool:
+    """The delete snapshot pyiceberg commits first in a compaction's overwrite: its hour is
+    empty, a state no reader should see."""
+    from pyiceberg.table.snapshots import Operation
+
+    s = snap.summary
+    return s is not None and s.operation == Operation.DELETE and COMPACTED_PROP in s.additional_properties
+
+
+def resolve_snapshot(events, *, snapshot_id: int | None = None, as_of_ms: int | None = None):
+    """The events snapshot to read: a given id, the one current at `as_of_ms`, or the current
+    one; never the delete half of a compaction (time travel to it lands on its append half)."""
+    if snapshot_id is not None and as_of_ms is not None:
+        raise ValueError("give a snapshot id or a time, not both")
+    if snapshot_id is not None:
+        snap = events.snapshot_by_id(snapshot_id)
+        if snap is None:
+            raise ValueError(f"no events snapshot {snapshot_id}")
+        if is_compaction_half(snap):
+            child = _child(events, snap)
+            raise ValueError(
+                f"snapshot {snapshot_id} is the first half of a compaction; read {child.snapshot_id}"
+                if child
+                else f"snapshot {snapshot_id} is the first half of an unfinished compaction"
+            )
+        return snap
+    if as_of_ms is not None:
+        snap = events.snapshot_as_of_timestamp(as_of_ms)
+        if snap is None:
+            raise ValueError("no events snapshot that early")
+    else:
+        snap = events.current_snapshot()
+    while snap is not None and is_compaction_half(snap):
+        snap = _child(events, snap)  # committed with it, so it exists
+    return snap
+
+
+def _child(events, snap):
+    return next((s for s in events.snapshots() if s.parent_snapshot_id == snap.snapshot_id), None)
 
 
 def paired_seals_snapshot(events, seals, snap):
@@ -193,7 +243,7 @@ class IcebergSink:
             self.events.overwrite(
                 merged,
                 overwrite_filter=_hour_filter(bucket),
-                snapshot_properties={"mailroom.compacted": bucket},
+                snapshot_properties={COMPACTED_PROP: bucket},
             )
             done += 1
         return done, skipped

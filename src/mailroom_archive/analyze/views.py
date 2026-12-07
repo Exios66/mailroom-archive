@@ -326,21 +326,18 @@ class IcebergState:
 def iceberg_state(root: Path, *, snapshot_id: int | None = None, as_of_ms: int | None = None) -> IcebergState:
     """The data files of one Iceberg snapshot: the current one, a given id, or the one current
     at `as_of_ms`. Seals are read as of the same moment as events."""
-    from ..export.iceberg import WATERMARK_PROP, local_path, open_tables, paired_seals_snapshot
+    from ..export.iceberg import (
+        WATERMARK_PROP,
+        local_path,
+        open_tables,
+        paired_seals_snapshot,
+        resolve_snapshot,
+    )
 
     events, seals = open_tables(root, create=False)
     if events is None:
         raise FileNotFoundError(f"no Iceberg tables under {root}")
-    if snapshot_id is not None:
-        snap = events.snapshot_by_id(snapshot_id)
-        if snap is None:
-            raise ValueError(f"no events snapshot {snapshot_id}")
-    elif as_of_ms is not None:
-        snap = events.snapshot_as_of_timestamp(as_of_ms)
-        if snap is None:
-            raise ValueError("no events snapshot that early")
-    else:
-        snap = events.current_snapshot()
+    snap = resolve_snapshot(events, snapshot_id=snapshot_id, as_of_ms=as_of_ms)
     at_ms = snap.timestamp_ms if snap else None
     seal_snap = paired_seals_snapshot(events, seals, snap)
 

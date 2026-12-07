@@ -142,6 +142,56 @@ async def test_closed_hour_is_compacted_in_one_overwrite_without_delete_files(wo
     assert count(root, "iceberg") == 54 and verify_warehouse(root, "iceberg").ok and sources_agree(root).ok
 
 
+async def test_time_travel_never_lands_on_the_empty_half_of_a_compaction(world):
+    """Regression (PR 5 review): pyiceberg commits an overwrite as a delete snapshot and then an
+    append; --snapshot, --as-of and the snapshot list exposed the delete one, an empty hour."""
+    store, feed, blobs, root, t = world
+    await run(store, feed, root, t + 3 * MIN, blobs=blobs)(since_us=t - HOUR_US)
+    await write_docs(store, 3, prefix="later", blobs=blobs)
+    await run(store, feed, root, now_us() + 3 * MIN, blobs=blobs)()
+    await run(store, feed, root, bucket_end_us(bucket_of_us(t)) + 8 * HOUR_US, blobs=blobs)()
+    events, _ = open_tables(root, create=False)
+    half = next(s for s in events.snapshots() if s.summary.operation.value == "delete")
+    assert count(root, "iceberg", as_of_ms=half.timestamp_ms) == 54  # lands on the append half
+    with pytest.raises(ValueError, match="first half of a compaction"):
+        iceberg_state(root, snapshot_id=half.snapshot_id)
+    with pytest.raises(ValueError, match="first half of a compaction"):
+        verify_warehouse(root, "iceberg", snapshot_id=half.snapshot_id)
+    out = CliRunner().invoke(app, ["analyze", "--root", str(root), "--snapshots"])
+    assert out.exit_code == 0 and str(half.snapshot_id) not in out.stdout
+
+
+async def test_a_reader_never_pairs_events_with_newer_seals(world, monkeypatch):
+    """Regression (PR 5 review): a reader loaded events, an exporter then committed more events
+    and their seals, and the reader loaded those seals: seals for events its snapshot lacks."""
+    import asyncio
+    import threading
+
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    store, feed, blobs, root, t = world
+    await run(store, feed, root, t + 3 * MIN, fmt="iceberg", blobs=blobs)(since_us=t - HOUR_US)
+    await write_docs(store, 3, prefix="later", blobs=blobs)
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t - HOUR_US)
+    real_load, raced = SqlCatalog.load_table, []
+
+    def load_then_race(self, name):
+        table = real_load(self, name)
+        if not raced:  # an export pass commits between the reader's two loads
+            raced.append(name)
+            th = threading.Thread(
+                target=lambda: asyncio.run(run(store, feed, root, at, fmt="iceberg", blobs=blobs)())
+            )
+            th.start()
+            th.join()
+        return table
+
+    monkeypatch.setattr(SqlCatalog, "load_table", load_then_race)
+    v = verify_warehouse(root, "iceberg")
+    assert raced and v.ok, [c for c in v.checks if not c.ok]
+
+
 async def test_seals_verify_from_the_iceberg_tables(world):
     store, feed, blobs, root, t = world
     at = bucket_end_us(bucket_of_us(t)) + HOUR_US

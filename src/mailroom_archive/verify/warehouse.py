@@ -142,14 +142,12 @@ def _best_cover(seals, leaves: list[Leaf], maybe: list[Leaf], shard: int) -> lis
 
 def _iceberg_files(root: Path, snapshot_id: int | None):
     """File checks for one Iceberg snapshot, and its readable events and seals files."""
-    from ..export.iceberg import local_path, open_tables, paired_seals_snapshot
+    from ..export.iceberg import local_path, open_tables, paired_seals_snapshot, resolve_snapshot
 
     events, seals = open_tables(root, create=False)
     if events is None:
         raise FileNotFoundError(f"no Iceberg tables under {root}")
-    snap = events.snapshot_by_id(snapshot_id) if snapshot_id is not None else events.current_snapshot()
-    if snapshot_id is not None and snap is None:
-        raise ValueError(f"no events snapshot {snapshot_id}")
+    snap = resolve_snapshot(events, snapshot_id=snapshot_id)
     seal_snap = paired_seals_snapshot(events, seals, snap)
     missing, altered, deletes = [], [], []
     out: dict[str, list[str]] = {"events": [], "seals": []}
