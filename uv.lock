@@ -456,8 +456,14 @@ dependencies = [
     { name = "xxhash" },
 ]
 
+[package.optional-dependencies]
+dojo = [
+    { name = "mailroom-record" },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "mailroom-archive", extra = ["dojo"] },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -469,6 +475,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=2.0.1" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "mailroom-record", marker = "extra == 'dojo'", git = "https://github.com/Exios66/mailroom-dojo?subdirectory=packages%2Frecord&rev=94be7f7ba40d7c897268c1ef0e17b7388fd49d84" },
     { name = "prometheus-client" },
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "pydantic", specifier = ">=2" },
@@ -481,12 +488,25 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"] },
     { name = "xxhash" },
 ]
+provides-extras = ["dojo"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "mailroom-archive", extras = ["dojo"] },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
+]
+
+[[package]]
+name = "mailroom-record"
+version = "0.1.0"
+source = { git = "https://github.com/Exios66/mailroom-dojo?subdirectory=packages%2Frecord&rev=94be7f7ba40d7c897268c1ef0e17b7388fd49d84#94be7f7ba40d7c897268c1ef0e17b7388fd49d84" }
+dependencies = [
+    { name = "pyarrow" },
+    { name = "pydantic" },
+    { name = "typer" },
+    { name = "zstandard" },
 ]
 
 [[package]]

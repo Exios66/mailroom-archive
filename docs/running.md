@@ -42,6 +42,9 @@ All settings come from environment variables:
 | `MAILROOM_ARCHIVE_QUEUE_SIZE` | `2000` | events per shard queue before 429 |
 | `MAILROOM_ARCHIVE_WAREHOUSE_DIR` | `./warehouse` | analysis warehouse; one folder per keyspace |
 | `MAILROOM_ARCHIVE_EXPORT_FORMAT` | `both` | `parquet`, `iceberg` or `both` |
+| `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED` | `false` | turns on the dojo run follower ([Dojo runs](#dojo-runs)) |
+| `MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` | unset | the `mailroom_record` store the follower reads (required when on) |
+| `MAILROOM_ARCHIVE_DOJO_POLL_SECONDS` | `30` | seconds between `dojo follow` passes |
 
 Every route except `/healthz` needs `Authorization: Bearer <token>`. With an empty token, no
 request can authenticate, so set both before serving.
@@ -130,6 +133,56 @@ uv run mailroom-archive verify seal 2026120714        # one hour's seals against
 Each pass prints a JSON report and exits 1 when something needs attention. The warehouse holds
 document content, so keep it on an encrypted volume like the blob store. Design, choices and
 limits: [the analysis layer](superpowers/specs/2026-12-07-archive-analysis-layer.md).
+
+## Dojo runs
+
+The archive can hold copies of the Mailroom Dojo's runs: the append-only, hash-chained
+`mailroom_record` runs that the engine writes and the Dojo scores. It is off by default.
+Turn it on with `MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED=true` and point
+`MAILROOM_ARCHIVE_DOJO_RECORD_ROOT` at a record store. While it is off, `dojo sync` and
+`dojo follow` exit 0 without connecting to anything, and the `dojo_*` tables stay empty.
+The tables come from migration `0003_dojo_runs`, which `schema migrate` applies either way.
+
+```bash
+uv run mailroom-archive dojo sync              # one pass; exit 1 if a run is refused or mismatched
+uv run mailroom-archive dojo follow            # a pass every MAILROOM_ARCHIVE_DOJO_POLL_SECONDS
+uv run mailroom-archive dojo verify <run_id>   # re-check an imported run from Cassandra alone
+```
+
+The follower reads the record store and never writes to it. For each run it checks the
+seals, runs `verify_run`, and imports only a run that verifies. It copies each document's
+chain up to the latest seal into `dojo_run_events_by_doc`. Each row keeps the stored line
+byte for byte, so the archive can recompute every hash and link on its own. Before it marks
+a run `imported`, it reads every chain back from Cassandra and checks it against the seal.
+A run's state is in `dojo_runs.status`:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | no seal yet |
+| `refused` | does not verify (failing problem kinds in `problems`), or the archive already holds a different run under that id |
+| `pruned` | pruned in the record store; unpack it there to import it |
+| `importing` | a pass is copying it, or one died part way (the next pass finishes it) |
+| `mismatch` | the readback disagreed with the seal (`problems`); the next pass imports it again |
+| `imported` | every chain up to `seal_n` matches the record |
+
+`dojo verify` checks the run against the seal stored with it, not against the archive's
+own document rows. The seal has to re-hash to the run's `seal_hash`, and every chain has to
+end at the heads and the event count that seal commits. This proves that the rows, the seal and
+the run row all agree. Someone who can rewrite all of them together can still forge a run, and only a
+comparison with the record store would catch that.
+
+Every write to `dojo_runs` is a lightweight transaction. It succeeds only if the row still has
+the seal hash the follower last read. So two followers can never mix two different runs under
+one id. Each claim also stores a fresh token, and every later write from that import needs the
+token. So if two imports of the same run overlap, the later claim takes over and the earlier
+import cannot overwrite the run's state. A follower that loses either race reports the run as
+`busy` and tries again on its next pass. A document's head in `dojo_run_docs` only moves
+forward, so an import bounded by an older seal that finishes late cannot pull it back. A run that differs from the one the archive already holds under that id is reported as
+`refused`, and the archive's row and events stay as they are.
+
+Events written after the latest seal wait for the next seal. The record package is the
+optional `dojo` extra, pinned to one `mailroom-dojo` commit in `pyproject.toml`
+(`[tool.uv.sources]`). The dev group installs it, so the tests always have it.
 
 ## Tests
 

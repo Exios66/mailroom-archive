@@ -23,6 +23,9 @@ TABLES = {
     "sim_runs",
     "schema_version",
     "schema_lock",
+    "dojo_runs",
+    "dojo_run_docs",
+    "dojo_run_events_by_doc",
 }
 
 
