@@ -130,7 +130,9 @@ uv run mailroom-archive verify warehouse              # files, chains, hashes an
 uv run mailroom-archive verify seal 2026120714        # one hour's seals against the live feed
 ```
 
-Each pass prints a JSON report and exits 1 when something needs attention. The warehouse holds
+Each pass prints a JSON report. A single run exits 1 when something needs attention; with
+`--every` the command keeps running and logs `archive_pass_failed` at error level instead, so
+alert on that log line, or run single passes from cron or a timer to alert on exit codes. The warehouse holds
 document content, so keep it on an encrypted volume like the blob store. Design, choices and
 limits: [the analysis layer](superpowers/specs/2026-12-07-archive-analysis-layer.md).
 

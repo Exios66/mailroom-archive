@@ -111,8 +111,10 @@ warehouse/archive/
 - zstd level 3, row groups of at most 500,000 rows, statistics on, rows sorted by
   `(doc_id, seq)` so per-document reads skip row groups.
 - Atomic file writes: temp name, fsync, rename, then the manifest (itself replaced
-  atomically). A replacement lists the new file before deleting the old ones. `recover()`
-  at the start of each pass forgets listed files that are gone, adopts complete files that
+  atomically). A replacement saves its intent (new path, old paths) in the manifest before
+  writing, so a crash leaves either the old parts or the new one, never both. `recover()`
+  at the start of each pass finishes or abandons such a replacement, forgets listed files
+  that are gone, adopts complete files that
   were renamed but not listed (only if their schema matches), deletes temp files, and leaves
   any foreign file for a person (reported, and failed by `verify`).
 - Compaction: a closed hour (past the re-scan and reconcile windows) written as several parts

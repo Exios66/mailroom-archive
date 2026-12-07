@@ -93,6 +93,7 @@ class ExportReport:
     backfilled: int = 0
     already_exported: int = 0
     feed_mismatch: int = 0
+    payload_missing: int = 0  # spilled payloads the blob store could not supply: exported as null
     head_ahead: int = 0
     writes: dict[str, int] = field(default_factory=dict)  # files (parquet) or snapshots (iceberg)
     compacted_hours: int = 0
@@ -105,7 +106,12 @@ class ExportReport:
 
     @property
     def ok(self) -> bool:
-        return not self.ttl_risk and not self.feed_mismatch and all(r.ok for r in self.reconcile)
+        return (
+            not self.ttl_risk
+            and not self.feed_mismatch
+            and not self.payload_missing
+            and all(r.ok for r in self.reconcile)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -221,6 +227,9 @@ class Exporter:
                     rep.backfilled += 1
                     log.warning("archive_gap_backfilled", doc_id=doc_id, seq=ev.seq)
                 row = self._row(ev, fr, head)
+                if row["payload"] is None and ev.payload_ref:
+                    rep.payload_missing += 1
+                    log.error("archive_export_payload_missing", doc_id=doc_id, seq=ev.seq)
                 for name in lacking:
                     out[name].setdefault(bucket_of(ev.event_id), []).append(row)
                     done[name].add((doc_id, ev.seq))

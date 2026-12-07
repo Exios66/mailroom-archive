@@ -194,7 +194,7 @@ def verify_warehouse(
     else:
         raise ValueError("source must be parquet or iceberg")
 
-    dup, gaps, links, payload_bad, hash_bad = [], [], [], [], []
+    dup, gaps, links, payload_bad, payload_gone, hash_bad = [], [], [], [], [], []
     leaves: dict[tuple[str, int], list[Leaf]] = defaultdict(list)
     # backfilled events: sealed if their feed row landed late, unsealed if it was lost
     maybe: dict[tuple[str, int], list[Leaf]] = defaultdict(list)
@@ -241,26 +241,36 @@ def verify_warehouse(
                     gaps.append(f"{doc}#{seq}")
                 if ph != prev_hash:
                     links.append(f"{doc}#{seq}")
-                if payload is not None and sha256(payload.encode("utf-8")).hex() != psha:
+                if payload is None and pref is not None:
+                    payload_gone.append(f"{doc}#{seq}")  # spilled, and the blob was not there to export
+                elif payload is not None and sha256(payload.encode("utf-8")).hex() != psha:
                     payload_bad.append(f"{doc}#{seq}")
-                recomputed = event_hash(
-                    doc_id=doc,
-                    seq=seq,
-                    kind=kind,
-                    occurred_us=occ,
-                    actor=actor,
-                    source=ev_source,
-                    source_ref=sref,
-                    payload_sha256=bytes.fromhex(psha),
-                    prev_hash=bytes.fromhex(ph),
-                )
-                if recomputed.hex() != eh:
+                try:
+                    recomputed = event_hash(
+                        doc_id=doc,
+                        seq=seq,
+                        kind=kind,
+                        occurred_us=occ,
+                        actor=actor,
+                        source=ev_source,
+                        source_ref=sref,
+                        payload_sha256=bytes.fromhex(psha),
+                        prev_hash=bytes.fromhex(ph),
+                    )
+                except ValueError:  # a hash column that is not hex: a failed row, not a crash
+                    recomputed = None
+                if recomputed is None or recomputed.hex() != eh:
                     hash_bad.append(f"{doc}#{seq}")
+                try:
+                    leaf = Leaf(uuid.UUID(eid), bytes.fromhex(eh))
+                except ValueError:  # no seal can cover it, so its hour's root check fails too
+                    leaf = None
+                    if not hash_bad or hash_bad[-1] != f"{doc}#{seq}":
+                        hash_bad.append(f"{doc}#{seq}")
                 if bf:
                     backfilled += 1
-                    maybe[(bucket, fshard)].append(Leaf(uuid.UUID(eid), bytes.fromhex(eh)))
-                else:
-                    leaves[(bucket, fshard)].append(Leaf(uuid.UUID(eid), bytes.fromhex(eh)))
+                if leaf is not None:
+                    (maybe if bf else leaves)[(bucket, fshard)].append(leaf)
                 prev_doc, prev_seq, prev_hash = doc, seq, eh
         con.close()
     checks += [
@@ -268,6 +278,7 @@ def verify_warehouse(
         _check("seq_contiguous", gaps),
         _check("prev_link", links),
         _check("payload_hash", payload_bad),
+        _check("payloads_present", payload_gone),
         _check("event_hash", hash_bad),
     ]
 

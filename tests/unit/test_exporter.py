@@ -1,11 +1,12 @@
 """The feed exporter and the warehouse: incremental, idempotent, reconciled, recoverable."""
 
 import json
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from analysis_data import now_us, write_docs
+from analysis_data import now_us, pin_ingest_clock, write_docs
 from fakes import FakeBlobs, FakeFeed, FakeStore
 
 from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
@@ -18,6 +19,11 @@ from mailroom_archive.seal.sealer import Sealer
 from mailroom_archive.verify.warehouse import verify_warehouse
 
 MIN = 60_000_000
+
+
+@pytest.fixture(autouse=True)
+def _ingest_clock(monkeypatch):
+    pin_ingest_clock(monkeypatch)
 
 
 @pytest.fixture
@@ -151,6 +157,79 @@ async def test_spilled_payload_is_exported_from_the_blob_store(tmp_path):
     assert verify_warehouse(tmp_path).ok
 
 
+async def test_spilled_payload_missing_from_the_blob_store_fails_the_pass_and_verify(tmp_path):
+    """Regression (PR 5 review): the row was exported with a null payload and nothing failed."""
+    store, blobs = FakeStore(), FakeBlobs()
+    from analysis_data import doc_events
+
+    from mailroom_archive.writer.pool import ShardPool
+
+    pool = ShardPool(store, None, shards=2, retry_delays=(0, 0, 0), blobs=blobs)
+    await pool.start()
+    ev = doc_events("big", 0)[0].model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
+    await pool.submit_batch([ev])
+    await pool.stop()
+    blobs.data.clear()  # the blob is gone by export time
+    t = now_us()
+    rep = await exporter(store, FakeFeed(store), tmp_path, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.payload_missing == 1 and not rep.ok
+    assert failed(verify_warehouse(tmp_path)) == {"payloads_present"}
+
+
+@pytest.mark.parametrize("crash_at", ["after_new_file", "before_new_file"])
+async def test_replacement_interrupted_by_a_crash_counts_every_row_once(world, monkeypatch, crash_at):
+    """Regression (PR 5 review): a crash after the replacement was listed but before the old
+    parts were deleted left both generations on disk and in the manifest."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 3 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    await write_docs(store, 3, prefix="later", blobs=blobs)
+    await exporter(store, feed, root, t + 4 * MIN, blobs).run_pass()
+    wh = Warehouse(root)
+    old = wh.files("events")
+    assert len(old) == 2
+    prefix = old[0].rsplit("/", 1)[0]
+    partition = dict(p.split("=", 1) for p in prefix.split("/")[1:])
+    table_ = wh.read(old)
+
+    real_replace = os.replace
+
+    def crash(*a, **k):
+        raise RuntimeError("crash")
+
+    def crash_on_parquet(src, dst):  # the manifest still saves; the new part never lands
+        if str(dst).endswith(".parquet"):
+            raise RuntimeError("crash")
+        real_replace(src, dst)
+
+    if crash_at == "after_new_file":
+        monkeypatch.setattr(Warehouse, "_finish_replace", crash)
+    else:
+        monkeypatch.setattr("mailroom_archive.export.warehouse.os.replace", crash_on_parquet)
+    with pytest.raises(RuntimeError):
+        wh.replace("events", old, partition, table_)
+    monkeypatch.undo()
+    pin_ingest_clock(monkeypatch)  # undo() also lifted the pinned clock
+    out = Warehouse(root).recover()
+    assert out["replaced" if crash_at == "after_new_file" else "abandoned"] == 1
+    v = verify_warehouse(root)
+    assert v.ok and v.events == 54, failed(v)
+
+
+async def test_verify_reports_a_hash_column_that_is_not_hex(world):
+    """Regression (PR 5 review): bytes.fromhex raised and stopped the whole verification."""
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    m = json.loads((root / MANIFEST).read_text())
+    rel = next(r for r in m["files"] if r.startswith("events/"))
+    rows = pq.ParquetFile(root / rel).read().to_pylist()
+    rows[0]["payload_sha256"] = "not-hex"
+    pq.write_table(pa.Table.from_pylist(rows, schema=EVENTS), root / rel)
+    m["files"][rel]["sha256"] = file_sha256(root / rel)
+    m["files"][rel]["bytes"] = (root / rel).stat().st_size
+    (root / MANIFEST).write_text(json.dumps(m))
+    assert {"payload_hash", "event_hash"} <= failed(verify_warehouse(root))
+
+
 async def test_parts_of_a_closed_hour_are_compacted(world):
     store, feed, blobs, root, t = world
     ex = await exporter(store, feed, root, t + 3 * MIN, blobs).run_pass(since_us=t - HOUR_US)
@@ -270,7 +349,14 @@ async def test_recovery_adopts_unlisted_parts_drops_missing_and_clears_temp(worl
     (root / MANIFEST).write_text(json.dumps(m))
     (root / rel).parent.joinpath(".part-x.parquet.tmp").write_bytes(b"partial")
     rep = await exporter(store, feed, root, t + 11 * MIN, blobs).run_pass()
-    assert rep.recovered["parquet"] == {"dropped": 1, "adopted": 1, "temp_removed": 1, "foreign": 0}
+    assert rep.recovered["parquet"] == {
+        "dropped": 1,
+        "adopted": 1,
+        "temp_removed": 1,
+        "foreign": 0,
+        "replaced": 0,
+        "abandoned": 0,
+    }
     assert rep.events_written == 0 and verify_warehouse(root).ok
 
 

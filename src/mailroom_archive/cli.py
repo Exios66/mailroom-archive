@@ -246,7 +246,9 @@ def _since_us(since: str | None) -> int | None:
 
 
 def _loop(make_pass, every: float | None) -> None:
-    """Run one pass, or one every `every` seconds; exit 1 if the last pass was not ok."""
+    """Run one pass and exit 1 if it was not ok; or, with `every`, run one pass every `every`
+    seconds until stopped. A loop does not exit on a failed pass (the next one may repair it):
+    it logs `archive_pass_failed` at error level, for log-based alerting."""
     import time
 
     while True:
@@ -254,6 +256,8 @@ def _loop(make_pass, every: float | None) -> None:
         typer.echo(json.dumps(rep.to_dict() if hasattr(rep, "to_dict") else rep, default=str))
         if every is None:
             raise typer.Exit(0 if rep.ok else 1)
+        if not rep.ok:
+            structlog.get_logger().error("archive_pass_failed", report=type(rep).__name__)
         time.sleep(every)
 
 

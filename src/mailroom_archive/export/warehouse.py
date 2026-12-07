@@ -9,9 +9,10 @@ Layout (spec §8.1), one root per keyspace:
 
 Every file is written to a dot-prefixed temporary name (which no `*.parquet` glob matches),
 fsynced, renamed into place, and only then listed in the manifest, which is itself replaced
-atomically. A replacement (compaction, a seals day) adds the new file to the manifest before
-deleting the old ones, so a crash can leave duplicates for a moment but never loses rows;
-`recover()` at the start of every pass settles whatever a crash left behind.
+atomically. A replacement (compaction, a seals day) first saves its intent (new path, old
+paths) in the manifest, so after a crash `recover()` either finishes it (the new file landed:
+the old ones are deleted) or abandons it (the old ones stand): rows are never lost and never
+left counted twice. `recover()` runs at the start of every pass.
 """
 
 from __future__ import annotations
@@ -125,7 +126,17 @@ class Warehouse:
     def recover(self) -> dict[str, int]:
         """Settle what a crash left: forget listed files that are gone, adopt complete files
         that were renamed into place but not yet listed, and remove temporary files."""
-        out = {"dropped": 0, "adopted": 0, "temp_removed": 0, "foreign": 0}
+        out = {"dropped": 0, "adopted": 0, "temp_removed": 0, "foreign": 0, "replaced": 0, "abandoned": 0}
+        for rel in list(self.manifest.get("replacing", {})):
+            path = self.root / rel
+            if path.exists():  # the new part landed: list it if need be, then retire the old ones
+                if rel not in self.manifest["files"]:
+                    self._list(rel, path, rel.split("/", 1)[0])
+                self._finish_replace(rel)
+                out["replaced"] += 1
+            else:  # it never landed: the old parts stand (a temp file, if any, goes below)
+                del self.manifest["replacing"][rel]
+                out["abandoned"] += 1
         for rel in list(self.manifest["files"]):
             if not (self.root / rel).exists():
                 del self.manifest["files"][rel]
@@ -154,7 +165,7 @@ class Warehouse:
                     out["adopted"] += 1
                 else:
                     out["foreign"] += 1
-        if out["dropped"] or out["adopted"]:
+        if out["dropped"] or out["adopted"] or out["replaced"] or out["abandoned"]:
             self._save()
         if any(out.values()):
             log.warning("archive_warehouse_recovered", **out)
@@ -172,7 +183,9 @@ class Warehouse:
         self.manifest["datasets"].setdefault(dataset, {"schema_version": DATASETS[dataset][1]})
 
     # ---- writing -----------------------------------------------------------------------
-    def write_part(self, dataset: str, partition: dict[str, str], table: pa.Table) -> str:
+    def write_part(
+        self, dataset: str, partition: dict[str, str], table: pa.Table, *, rel: str | None = None
+    ) -> str:
         """Write one immutable part and list it. Returns its path relative to the root."""
         schema = DATASETS[dataset][0]
         if not same_columns(table.schema, schema):
@@ -180,7 +193,7 @@ class Warehouse:
         table = table.replace_schema_metadata(schema.metadata)
         d = self.root / partition_dir(dataset, partition)
         d.mkdir(parents=True, exist_ok=True)
-        name = f"part-{uuid.uuid4().hex}.parquet"
+        name = rel.rsplit("/", 1)[1] if rel else f"part-{uuid.uuid4().hex}.parquet"
         tmp = d / f".{name}.tmp"
         pq.write_table(
             table,
@@ -200,14 +213,25 @@ class Warehouse:
         return rel
 
     def replace(self, dataset: str, old: list[str], partition: dict[str, str], table: pa.Table) -> str:
-        """Swap `old` parts for one new part: new file listed first, old files deleted after."""
-        rel = self.write_part(dataset, partition, table)
-        for o in old:
-            (self.root / o).unlink(missing_ok=True)
-        for o in old:
-            self.manifest["files"].pop(o, None)
+        """Swap `old` parts for one new part holding the same rows.
+
+        The intent (new path, old paths) is saved in the manifest before the new file is
+        written, so a crash at any point leaves either the old parts (the new file never landed:
+        `recover` drops the intent) or the new one (it landed: `recover` deletes the old ones).
+        Readers never see both for longer than the window between two file operations.
+        """
+        rel = f"{partition_dir(dataset, partition)}/part-{uuid.uuid4().hex}.parquet"
+        self.manifest.setdefault("replacing", {})[rel] = list(old)
+        self._save()
+        self.write_part(dataset, partition, table, rel=rel)
+        self._finish_replace(rel)
         self._save()
         return rel
+
+    def _finish_replace(self, rel: str) -> None:
+        for o in self.manifest["replacing"].pop(rel):
+            (self.root / o).unlink(missing_ok=True)
+            self.manifest["files"].pop(o, None)
 
     def read(self, rels: list[str]) -> pa.Table | None:
         """Concatenate listed parts (file columns only; no hive partition columns)."""
