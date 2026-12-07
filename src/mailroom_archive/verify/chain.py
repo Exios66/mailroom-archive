@@ -41,15 +41,21 @@ def _payload(ev: StoredEvent, blobs: Any | None) -> bytes | None:
     return blobs.get(digest)
 
 
-def _upstream_mismatch(ev: StoredEvent, body: bytes) -> bool:
+def _upstream_problem(ev: StoredEvent, body: bytes) -> str | None:
+    """Why a unified audit_row fails hash version 2, or None when it passes or is not checked."""
     if str(ev.kind) != "audit_row":
-        return False
-    row = json.loads(body)
+        return None
+    try:
+        row = json.loads(body)
+    except ValueError:  # includes UnicodeDecodeError: a damaged payload is reported, never raised
+        return "audit_row payload is not JSON"
     if not isinstance(row, dict) or row.get("legacy") or not isinstance(row.get("entry_hash"), str):
-        return False
+        return None
     if row.get("hash_version", UPSTREAM_HASH_VERSION) != UPSTREAM_HASH_VERSION:
-        return False
-    return bool(upstream_entry_hash(row) != row["entry_hash"])
+        return None
+    if upstream_entry_hash(row) != row["entry_hash"]:
+        return "entry_hash does not match the pipeline row (hash version 2)"
+    return None
 
 
 def verify_events(doc_id: str, events: list[StoredEvent], blobs: Any | None) -> VerifyReport:
@@ -88,15 +94,8 @@ def verify_events(doc_id: str, events: list[StoredEvent], blobs: Any | None) -> 
             )
         elif sha256(body) != ev.payload_sha256:
             failed.append(Check(name="payload_hash", ok=False, seq=ev.seq))
-        elif _upstream_mismatch(ev, body):
-            failed.append(
-                Check(
-                    name="upstream_hash",
-                    ok=False,
-                    seq=ev.seq,
-                    detail="entry_hash does not match the pipeline row (hash version 2)",
-                )
-            )
+        elif (problem := _upstream_problem(ev, body)) is not None:
+            failed.append(Check(name="upstream_hash", ok=False, seq=ev.seq, detail=problem))
         recomputed = event_hash(
             doc_id=doc_id,
             seq=ev.seq,

@@ -149,3 +149,14 @@ def test_rows_the_pipeline_did_not_hash_with_version_2_are_not_checked():
     other_version = {**two_upstream_rows()[0], "hash_version": 1, "entry_hash": "00" * 32}
     no_hash = {k: v for k, v in two_upstream_rows()[0].items() if k != "entry_hash"}
     assert verify_events("d", audit_chain([legacy, other_version, no_hash]), None).ok
+
+
+def test_audit_row_whose_payload_is_not_json_fails_without_raising():
+    # Review finding: a stored audit_row payload that is not JSON (its digest still
+    # matching) made verify raise instead of reporting the row.
+    evs = audit_chain(two_upstream_rows())
+    evs[1] = stored(doc_id="d", seq=2, kind="audit_row", payload=None, prev_hash=evs[0].event_hash)
+    body = b'{"entry_hash": "ab'
+    evs[1] = evs[1].model_copy(update={"payload": body, "payload_sha256": hashlib.sha256(body).digest()})
+    bad = [c for c in verify_events("d", evs, None).checks if not c.ok]
+    assert ("upstream_hash", 2) in [(c.name, c.seq) for c in bad]
