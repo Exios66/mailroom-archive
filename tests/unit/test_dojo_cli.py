@@ -37,3 +37,11 @@ def test_on_without_the_record_package_says_which_extra(monkeypatch, no_cassandr
     monkeypatch.setitem(sys.modules, "mailroom_record", None)  # makes the import fail
     result = CliRunner().invoke(cli.app, ["dojo", "sync"])
     assert result.exit_code == 2 and "mailroom-archive[dojo]" in result.output
+
+
+@pytest.mark.parametrize("interval", ["0", "-1"])
+def test_follow_refuses_an_interval_that_is_not_above_zero(monkeypatch, no_cassandra, interval):
+    """Regression (review of PR 2): a negative interval made follow poll without pausing."""
+    monkeypatch.setenv("MAILROOM_ARCHIVE_DOJO_RUNS_ENABLED", "true")
+    result = CliRunner().invoke(cli.app, ["dojo", "follow", "--interval", interval])
+    assert result.exit_code == 2 and "--interval" in result.output

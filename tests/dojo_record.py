@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from mailroom_record import BlobStore, EventLog, Run, seal_run
 
-from mailroom_archive.dojo.store import BATCH_ROWS, DocRow, EventRow, RunRow
+from mailroom_archive.dojo.store import BATCH_ROWS, Absent, DocRow, EventRow, RunRow
 from mailroom_archive.store.session import StoreUnavailable
 
 DOC_A = "a" * 64
@@ -85,13 +85,23 @@ class FakeRunStore:
         self.writes = 0
         self.fail_events_after: int | None = None  # put_events calls that succeed before an outage
         self.tamper = None  # callable(EventRow) -> EventRow | None (None drops the row)
+        self.before_cas = None  # callable(store), run once before the next cas_run: a racing writer
 
     async def get_run(self, run_id: str) -> RunRow | None:
         return self.runs.get(run_id)
 
-    async def put_run(self, row: RunRow) -> None:
+    async def cas_run(self, row: RunRow, expected) -> bool:
+        if self.before_cas is not None:
+            hook, self.before_cas = self.before_cas, None
+            hook(self)
+        current = self.runs.get(row.run_id)
+        if isinstance(expected, Absent) and current is not None:
+            return False
+        if not isinstance(expected, Absent) and (current is None or current.seal_hash != expected):
+            return False
         self.writes += 1
         self.runs[row.run_id] = replace(row, problems=dict(row.problems))
+        return True
 
     async def put_events(self, rows: list[EventRow]) -> None:
         assert len({(r.run_id, r.doc_id) for r in rows}) == 1 and len(rows) <= BATCH_ROWS

@@ -31,6 +31,7 @@ RUN_COLUMNS = (
     "seal_hash",
     "seal_event_count",
     "seal_documents",
+    "seal",
     "checked_at",
     "imported_at",
 )
@@ -57,6 +58,13 @@ EVENT_COLUMNS = (
     "stored",
 )
 
+
+class Absent:
+    """``cas_run``'s expectation that no ``dojo_runs`` row exists yet."""
+
+
+ABSENT = Absent()
+
 # Rows per single-partition batch: an event row is a few KB, so this stays well under
 # Cassandra's batch size warning.
 BATCH_ROWS = 50
@@ -82,6 +90,7 @@ class RunRow:
     seal_hash: bytes | None = None
     seal_event_count: int | None = None
     seal_documents: int | None = None
+    seal: bytes | None = None
     checked_at: datetime | None = None
     imported_at: datetime | None = None
 
@@ -125,10 +134,15 @@ class DojoRunStore:
         self.s, self.ks = session, keyspace
         p = session.prepare
         self._get_run = p(f"SELECT {', '.join(RUN_COLUMNS)} FROM {keyspace}.dojo_runs WHERE run_id = ?")
-        self._put_run = p(
+        # Every dojo_runs write is a lightweight transaction conditioned on the seal hash the
+        # writer last read, so two followers can never interleave two different runs under
+        # one id (and LWT and plain writes are never mixed on one row).
+        self._insert_run = p(
             f"INSERT INTO {keyspace}.dojo_runs ({', '.join(RUN_COLUMNS)}) "
-            f"VALUES ({', '.join('?' * len(RUN_COLUMNS))})"
+            f"VALUES ({', '.join('?' * len(RUN_COLUMNS))}) IF NOT EXISTS"
         )
+        sets = ", ".join(f"{c} = ?" for c in RUN_COLUMNS if c != "run_id")
+        self._update_run = p(f"UPDATE {keyspace}.dojo_runs SET {sets} WHERE run_id = ? IF seal_hash = ?")
         self._put_doc = p(
             f"INSERT INTO {keyspace}.dojo_run_docs (run_id, doc_id, head_seq, head_hash, events) "
             f"VALUES (?, ?, ?, ?, ?)"
@@ -152,8 +166,15 @@ class DojoRunStore:
         r = rows[0]
         return RunRow(**{**r, "problems": dict(r["problems"] or {})})
 
-    async def put_run(self, row: RunRow) -> None:
-        await run(self.s, self._put_run, tuple(getattr(row, c) for c in RUN_COLUMNS))
+    async def cas_run(self, row: RunRow, expected: bytes | None | Absent) -> bool:
+        """Write ``row`` only if the stored row's ``seal_hash`` is still ``expected`` (``ABSENT``:
+        only if there is no row yet). Returns whether it was applied."""
+        if isinstance(expected, Absent):
+            rows = await run(self.s, self._insert_run, tuple(getattr(row, c) for c in RUN_COLUMNS))
+        else:
+            values = tuple(getattr(row, c) for c in RUN_COLUMNS if c != "run_id")
+            rows = await run(self.s, self._update_run, (*values, row.run_id, expected))
+        return bool(rows and rows[0].get("[applied]"))
 
     async def put_events(self, rows: list[EventRow]) -> None:
         """Write rows of one document; each batch stays in one partition (atomic, isolated)."""

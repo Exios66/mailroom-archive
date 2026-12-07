@@ -45,11 +45,12 @@ import structlog
 from mailroom_record import BlobStore, EventLog, Seal, verify_run
 from mailroom_record.hashing import canonical_json
 from mailroom_record.log import CorruptLine
+from mailroom_record.models import seal_hash
 from mailroom_record.seal import SealCorrupt, list_seals
 
 from ..store.session import StoreUnavailable
 from .chain import check_run
-from .store import BATCH_ROWS, DocRow, DojoRunStore, EventRow, RunRow
+from .store import ABSENT, BATCH_ROWS, DocRow, DojoRunStore, EventRow, RunRow
 
 log = structlog.get_logger("mailroom_archive.dojo")
 
@@ -62,6 +63,9 @@ class RunOutcome:
     status: str
     detail: str | None = None
     events: int = 0
+
+
+BUSY = "another follower changed this run's row; the next pass retries"
 
 
 def _now() -> datetime:
@@ -184,6 +188,10 @@ class DojoRunFollower:
             and existing.seal_hash == bytes.fromhex(seals[-1].hash)
         ):
             return RunOutcome(run_id, "imported", "already imported at this seal")
+        if seals is not None and (conflict := self._conflict(existing, seals)):
+            # Another run under an id the archive holds: report it, and leave the row and the
+            # imported events exactly as they are.
+            return RunOutcome(run_id, "refused", conflict)
 
         report = verify_run(rlog, blobs, run_id)
         if report.pruned_archive is not None:
@@ -195,9 +203,9 @@ class DojoRunFollower:
             return await self._set(run_id, "waiting", "no seal yet")
 
         seal = seals[-1]
-        if conflict := self._conflict(existing, seals):
-            return await self._set(run_id, "refused", conflict)
 
+        if seal_hash(seal.model_dump(mode="json")) != seal.hash:
+            return await self._set(run_id, "refused", f"seal {seal.n} does not re-hash in its current form")
         header = rlog.read_run(run_id)
         base = RunRow(
             run_id=run_id,
@@ -214,8 +222,11 @@ class DojoRunFollower:
             seal_hash=bytes.fromhex(seal.hash),
             seal_event_count=seal.event_count,
             seal_documents=len(seal.doc_heads),
+            seal=canonical_json(seal.model_dump(mode="json")),
         )
-        await self.store.put_run(replace(base, checked_at=self.clock()))
+        expected = ABSENT if existing is None else existing.seal_hash
+        if not await self.store.cas_run(replace(base, checked_at=self.clock()), expected):
+            return RunOutcome(run_id, "busy", BUSY)
         try:
             bounds = self._bounds(rlog, run_id, seal)
             missing = len(set(seal.doc_heads) - set(bounds))
@@ -237,7 +248,9 @@ class DojoRunFollower:
                 base=base,
             )
         now = self.clock()
-        await self.store.put_run(replace(base, status="imported", checked_at=now, imported_at=now))
+        done = replace(base, status="imported", checked_at=now, imported_at=now)
+        if not await self.store.cas_run(done, base.seal_hash):
+            return RunOutcome(run_id, "busy", BUSY)
         return RunOutcome(run_id, "imported", f"seal {seal.n}: {chains.events} events", written)
 
     @staticmethod
@@ -311,5 +324,7 @@ class DojoRunFollower:
             row.problems,
         )
         if not same:
-            await self.store.put_run(row)
+            expected = ABSENT if existing is None else existing.seal_hash
+            if not await self.store.cas_run(row, expected):
+                return RunOutcome(run_id, "busy", BUSY)
         return RunOutcome(run_id, status, detail)

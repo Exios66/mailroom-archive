@@ -92,6 +92,18 @@ A run's state is in `dojo_runs.status`:
 | `mismatch` | the readback disagreed with the seal (`problems`); the next pass imports it again |
 | `imported` | every chain up to `seal_n` matches the record |
 
+`dojo verify` checks the run against the seal stored with it, not against the archive's
+own document rows. The seal has to re-hash to the run's `seal_hash`, and every chain has to
+end at the heads and the event count that seal commits. This proves that the rows, the seal and
+the run row all agree. Someone who can rewrite all of them together can still forge a run, and only a
+comparison with the record store would catch that.
+
+Every write to `dojo_runs` is a lightweight transaction. It succeeds only if the row still has
+the seal hash the follower last read. So two followers can never mix two different runs under
+one id. A follower that loses that race reports the run as `busy` and tries again on its next
+pass. A run that differs from the one the archive already holds under that id is reported as
+`refused`, and the archive's row and events stay as they are.
+
 Events written after the latest seal wait for the next seal. The record package is the
 optional `dojo` extra, pinned to one `mailroom-dojo` commit in `pyproject.toml`
 (`[tool.uv.sources]`). The dev group installs it, so the tests always have it.

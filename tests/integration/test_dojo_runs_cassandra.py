@@ -1,13 +1,15 @@
 """The dojo run follower against Cassandra: an imported run reads back as the record's chains."""
 
+from dataclasses import replace
+
 import pytest
 from dojo_record import DOC_A, sealed_run, stored_lines
 from mailroom_record.hashing import canonical_json
 from mailroom_record.seal import list_seals
 
-from mailroom_archive.dojo.chain import check_run
+from mailroom_archive.dojo.chain import check_imported, check_run
 from mailroom_archive.dojo.follower import DojoRunFollower
-from mailroom_archive.dojo.store import BATCH_ROWS, DojoRunStore
+from mailroom_archive.dojo.store import ABSENT, BATCH_ROWS, DojoRunStore, RunRow
 
 pytestmark = pytest.mark.integration
 
@@ -32,6 +34,7 @@ async def test_an_imported_run_reads_back_byte_for_byte(tmp_path, dojo_store):
     row = await dojo_store.get_run("it-parity")
     assert (row.status, row.seal_n, row.seal_hash.hex()) == ("imported", seal.n, seal.hash)
     assert (await check_run(dojo_store, "it-parity", seal.doc_heads, seal.event_count)).ok
+    assert (await check_imported(dojo_store, "it-parity")).ok
 
 
 async def test_a_row_changed_in_cassandra_fails_the_readback(tmp_path, ks_session, ks, dojo_store):
@@ -45,3 +48,17 @@ async def test_a_row_changed_in_cassandra_fails_the_readback(tmp_path, ks_sessio
     seal = list_seals(rec.log, "it-tamper")[-1]
     report = await check_run(dojo_store, "it-tamper", seal.doc_heads, seal.event_count)
     assert not report.ok and report.counts() == {"column_mismatch": 1}
+
+
+async def test_run_rows_change_only_from_the_seal_hash_the_writer_read(dojo_store):
+    """The claim behind one-run-per-id: Cassandra refuses a write from a stale read."""
+    a, b = b"\x0a" * 32, b"\x0b" * 32
+    waiting = RunRow(run_id="it-cas", status="waiting")
+    assert await dojo_store.cas_run(waiting, ABSENT)
+    assert not await dojo_store.cas_run(waiting, ABSENT)  # a row exists now
+    claim_a = RunRow(run_id="it-cas", status="importing", seal_n=0, seal_hash=a)
+    assert await dojo_store.cas_run(claim_a, None)  # from the row with no seal yet
+    claim_b = RunRow(run_id="it-cas", status="importing", seal_n=0, seal_hash=b)
+    assert not await dojo_store.cas_run(claim_b, None)  # stale: a claimed it first
+    assert (await dojo_store.get_run("it-cas")).seal_hash == a
+    assert await dojo_store.cas_run(replace(claim_a, status="imported"), a)

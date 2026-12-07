@@ -20,9 +20,9 @@ from mailroom_record.hashing import canonical_json
 from mailroom_record.models import event_hash
 from mailroom_record.seal import list_seals
 
-from mailroom_archive.dojo.chain import check_rows, check_run
+from mailroom_archive.dojo.chain import check_imported, check_rows, check_run
 from mailroom_archive.dojo.follower import DojoRunFollower
-from mailroom_archive.dojo.store import BATCH_ROWS
+from mailroom_archive.dojo.store import BATCH_ROWS, DocRow, RunRow
 from mailroom_archive.store.session import StoreUnavailable
 
 
@@ -145,6 +145,32 @@ async def test_another_run_under_an_imported_id_is_refused_and_the_archive_kept(
     )
 
 
+async def test_a_follower_racing_another_run_under_the_same_id_backs_off(tmp_path):
+    """Regression (review of PR 2): the conflict check read the run row, then wrote it
+    unconditionally, so two followers could interleave two different runs under one id."""
+    store = FakeRunStore()
+    first = sealed_run(tmp_path / "one")
+    other = sealed_run(tmp_path / "two", sizes={DOC_A: 4})
+
+    def other_claims_first(s):
+        s.runs["r1"] = RunRow(run_id="r1", status="importing", seal_n=0, seal_hash=b"\x01" * 32)
+
+    store.before_cas = other_claims_first  # lands between this follower's read and its claim
+    [out] = await follower(store, first.root).sync_once()
+    assert out.status == "busy" and store.events == {}
+    assert store.runs["r1"].seal_hash == b"\x01" * 32
+    [out] = await follower(store, other.root).sync_once()
+    assert out.status == "refused" and store.events == {}
+
+
+async def test_a_conflicting_run_leaves_the_imported_row_as_it_was(tmp_path):
+    store = FakeRunStore()
+    await follower(store, sealed_run(tmp_path / "one").root).sync_once()
+    before = store.runs["r1"]
+    await follower(store, sealed_run(tmp_path / "two", sizes={DOC_A: 4}).root).sync_once()
+    assert store.runs["r1"] == before
+
+
 async def test_a_pruned_run_is_reported_not_imported(tmp_path):
     rec = sealed_run(tmp_path / "rec")
     pack_run(rec.root, "r1", tmp_path / "r1.tar.zst")
@@ -229,3 +255,46 @@ async def test_readback_refuses_a_chain_that_stops_short_of_the_sealed_head(tmp_
     seal = list_seals(rec.log, "r1")[-1]
     rows = (await store.chain("r1", DOC_B))[:-1]
     assert [p.kind for p in check_rows("r1", DOC_B, rows, seal.doc_heads[DOC_B])] == ["head_mismatch"]
+
+
+# --- re-verifying from the archive alone (dojo verify) -------------------------------------
+
+
+async def imported(tmp_path):
+    rec = sealed_run(tmp_path / "rec")
+    store = FakeRunStore()
+    await follower(store, rec.root).sync_once()
+    return store
+
+
+async def test_an_untouched_import_re_verifies_from_the_archive_alone(tmp_path):
+    store = await imported(tmp_path)
+    report = await check_imported(store, "r1")
+    assert report.ok and (report.documents, report.events) == (2, 5)
+    assert await check_imported(store, "r2") is None
+
+
+async def test_a_consistent_rewrite_of_rows_and_heads_is_caught_by_the_stored_seal(tmp_path):
+    """Regression (review of PR 2): heads were read from dojo_run_docs, so rewriting the last
+    event and its document row together passed. The heads now come from the stored seal."""
+    store = await imported(tmp_path)
+    rows = store.events[("r1", DOC_B)]
+    last = max(rows)
+    raw = json.loads(rows[last].stored) | {"node": "extract"}
+    raw["hash"] = event_hash(raw)
+    rows[last] = replace(
+        rows[last], node="extract", event_hash=bytes.fromhex(raw["hash"]), stored=canonical_json(raw)
+    )
+    store.docs_["r1"][DOC_B] = DocRow("r1", DOC_B, last, bytes.fromhex(raw["hash"]), last + 1)
+    report = await check_imported(store, "r1")
+    assert not report.ok and {"head_mismatch", "doc_head"} <= set(report.counts())
+
+
+async def test_a_stored_seal_that_no_longer_matches_the_run_row_is_caught(tmp_path):
+    store = await imported(tmp_path)
+    seal = json.loads(store.runs["r1"].seal) | {"event_count": 99}
+    store.runs["r1"] = replace(store.runs["r1"], seal=canonical_json(seal))
+    report = await check_imported(store, "r1")
+    assert not report.ok and "seal" in report.counts()
+    store.runs["r1"] = replace(store.runs["r1"], seal=b"{")
+    assert (await check_imported(store, "r1")).counts() == {"seal": 1}

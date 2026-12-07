@@ -6,6 +6,12 @@ canonical form, they hash to the event's hash under the record's rule, each link
 before it from ``GENESIS``, the typed columns agree with them, and each document's last hash
 and the run's event count are the ones the seal commits.
 
+``check_imported`` anchors that check on the seal the archive stored with the run: the seal
+must re-hash to the run's ``seal_hash``, and its heads and count (not the archive's own
+``dojo_run_docs``) are what the chains must end at. Anyone who can rewrite the run row, the
+seal, every document row and every event row consistently can still forge a run; only a
+comparison with the record store, or a seal hash kept elsewhere, catches that.
+
 Problems name a document, a seq and a kind, never stored content.
 """
 
@@ -18,7 +24,7 @@ from dataclasses import dataclass
 
 from mailroom_record import GENESIS
 from mailroom_record.hashing import canonical_json
-from mailroom_record.models import event_hash
+from mailroom_record.models import event_hash, seal_hash
 
 from .store import DojoRunStore, EventRow
 
@@ -42,7 +48,8 @@ _COPIED = (
 
 @dataclass(frozen=True)
 class ChainProblem:
-    # documents, seq_gap, not_canonical, bad_hash, broken_link, column_mismatch, head_mismatch, count
+    # seal, doc_head, documents, seq_gap, not_canonical, bad_hash, broken_link, column_mismatch,
+    # head_mismatch, count
     kind: str
     doc_id: str | None
     seq: int | None
@@ -127,3 +134,36 @@ async def check_run(
             ChainProblem("count", None, None, f"{total} events imported, seal commits {event_count}")
         )
     return ChainReport(run_id, not problems, len(heads), total, problems)
+
+
+async def check_imported(store: DojoRunStore, run_id: str) -> ChainReport | None:
+    """Re-verify an imported run from the archive alone, against the seal stored with it.
+
+    ``None`` when the archive holds no imported seal for ``run_id``.
+    """
+    row = await store.get_run(run_id)
+    if row is None or row.seal is None or row.seal_hash is None:
+        return None
+    try:
+        seal = json.loads(row.seal)
+        heads, count = dict(seal["doc_heads"]), int(seal["event_count"])
+        sealed_ok = (
+            isinstance(seal, dict)
+            and seal_hash(seal) == seal.get("hash") == row.seal_hash.hex()
+            and seal.get("run_id") == run_id
+            and seal.get("n") == row.seal_n
+        )
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return ChainReport(
+            run_id, False, 0, 0, [ChainProblem("seal", None, None, "stored seal is unreadable")]
+        )
+    report = await check_run(store, run_id, heads, count)
+    problems = list(report.problems)
+    if not sealed_ok:
+        problems.insert(0, ChainProblem("seal", None, None, "stored seal does not match the run's seal hash"))
+    for d in await store.docs(run_id):
+        if d.doc_id in heads and d.head_hash.hex() != heads[d.doc_id]:
+            problems.append(
+                ChainProblem("doc_head", d.doc_id, None, "document row head differs from the seal")
+            )
+    return ChainReport(run_id, not problems, report.documents, report.events, problems)

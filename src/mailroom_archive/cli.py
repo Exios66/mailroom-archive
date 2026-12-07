@@ -145,11 +145,13 @@ def dojo_sync() -> None:
 @dojo_app.command("follow")
 def dojo_follow(interval: float | None = typer.Option(None, help="seconds between passes")) -> None:
     """Run passes until interrupted (default interval MAILROOM_ARCHIVE_DOJO_POLL_SECONDS)."""
+    if interval is not None and not interval > 0:
+        raise typer.BadParameter("must be a number of seconds above 0", param_hint="--interval")
     s = Settings()
     if _dojo_off(s):
         raise typer.Exit(0)
     _json_logs()
-    raise typer.Exit(asyncio.run(_dojo_pass(s, interval or s.dojo_poll_seconds)))
+    raise typer.Exit(asyncio.run(_dojo_pass(s, interval if interval is not None else s.dojo_poll_seconds)))
 
 
 @dojo_app.command("verify")
@@ -159,7 +161,7 @@ def dojo_verify(run_id: str, as_json: bool = typer.Option(False, "--json")) -> N
 
     _need_record_package()
 
-    from .dojo.chain import check_run
+    from .dojo.chain import check_imported
     from .dojo.store import DojoRunStore
     from .store.session import connect
 
@@ -170,18 +172,14 @@ def dojo_verify(run_id: str, as_json: bool = typer.Option(False, "--json")) -> N
 
         async def check():
             row = await store.get_run(run_id)
-            if row is None or row.seal_n is None:
-                return None
-            heads = {d.doc_id: d.head_hash.hex() for d in await store.docs(run_id)}
-            return row, await check_run(store, run_id, heads, row.seal_event_count or 0)
+            return row, await check_imported(store, run_id)
 
-        found = asyncio.run(check())
+        row, report = asyncio.run(check())
     finally:
         session.cluster.shutdown()
-    if found is None:
+    if row is None or report is None:
         typer.echo(f"{run_id}: not imported", err=True)
         raise typer.Exit(2)
-    row, report = found
     if as_json:
         import json
 
