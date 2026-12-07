@@ -319,7 +319,9 @@ class Exporter:
         # late seals land up to the sealer's late window after their hour: re-check a day back
         first = day_before(day_of(bucket_of_us(start - RECONCILE_LOOKBACK_US)))
         for day in days_between(first, day_of(bucket_of_us(cutoff))):
-            seals = await self.feed.seals_for_day(day)
+            # only hours whose events are all exported by now, so a seals snapshot never holds
+            # a seal for events its paired events snapshot lacks (later passes add the rest)
+            seals = [s for s in await self.feed.seals_for_day(day) if bucket_end_us(s.bucket) - 1 <= cutoff]
             if not seals:
                 continue
             changed = [s.write_seals(day, seals) for s in self.sinks]

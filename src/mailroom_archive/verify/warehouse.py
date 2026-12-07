@@ -32,6 +32,7 @@ from ..export.exporter import seal_from_parquet
 from ..export.schema import DATASETS, file_identity, same_columns
 from ..export.warehouse import MANIFEST, file_sha256
 from ..seal.model import Leaf, SealCheck, verify_links, verify_shard_hour
+from ..writer.shards import FEED_SHARDS
 
 MAX_LISTED = 20
 MAX_BACKFILL_CHOICES = 10
@@ -283,7 +284,9 @@ def verify_warehouse(
     sealed_hours = {b for b, _ in by_hour}
     unsealed = sorted({f"{b}/{s}" for (b, s) in [*leaves, *maybe] if b not in sealed_hours})
     chain: list[SealCheck] = verify_links(seals) if seals else []
+    stray = [f"{s.bucket}/{s.shard}:{s.seal_no}" for s in seals if not 0 <= s.shard < FEED_SHARDS]
     checks += [
+        _check("seal_shards", stray),
         _check("seal_roots", seal_bad),
         _check("seal_chain", [f"shard {c.shard}:{c.name}:{c.detail}" for c in chain if not c.ok]),
         WarehouseCheck(

@@ -16,6 +16,8 @@ from ..core.hashing import sha256
 from .merkle import merkle_root
 
 SEAL_VERSION = "s1"
+# subsets find_late may try when WRITETIME alone does not name the late rows (each costs a root)
+MAX_LATE_COMBINATIONS = 4096
 
 
 @dataclass(frozen=True)
@@ -165,16 +167,24 @@ def verify_shard_hour(seals: Sequence[Seal], leaves: Sequence[Leaf], *, shard: i
 
 
 def find_late(
-    seal0: Seal, late: Sequence[Seal], leaves: Sequence[Leaf], *, since_us: int, max_candidates: int = 16
+    seal0: Seal,
+    late: Sequence[Seal],
+    leaves: Sequence[Leaf],
+    *,
+    since_us: int,
+    max_combinations: int = MAX_LATE_COMBINATIONS,
 ):
     """Which events became visible after the hour seal was taken.
 
     The hour seal does not list its events (an hour can hold far too many ids for one row), so
     late events are found as the subset of recently written rows (WRITETIME >= since_us) whose
-    removal makes the rest recompute to the hour seal's root and count. Returns that subset
+    removal makes the rest recompute to the hour seal's root and count. The rows written after
+    the seal are tried first (the usual case, at any count); otherwise every subset of the right
+    size is tried, while there are at most `max_combinations` of them. Returns that subset
     (possibly empty), or None when no subset works: the shard-hour no longer matches its seal.
     """
     from itertools import combinations
+    from math import comb
 
     covered_late = {i for s in late for i in s.leaf_ids}
     rest = [leaf for leaf in leaves if leaf.event_id not in covered_late]
@@ -183,12 +193,19 @@ def find_late(
         return None
     if extra == 0:
         return [] if root_matches(seal0, rest) else None
+
+    def fits(ids: set) -> bool:
+        return root_matches(seal0, [leaf for leaf in rest if leaf.event_id not in ids])
+
     candidates = [leaf for leaf in rest if leaf.write_us is not None and leaf.write_us >= since_us]
-    if len(candidates) < extra or len(candidates) > max_candidates:
+    sealed_us = seal0.sealed_at_ms * 1000
+    after = [leaf for leaf in candidates if leaf.write_us is not None and leaf.write_us > sealed_us]
+    if len(after) == extra and fits({leaf.event_id for leaf in after}):
+        return after
+    if len(candidates) < extra or comb(len(candidates), extra) > max_combinations:
         return None
     for combo in combinations(candidates, extra):
-        ids = {leaf.event_id for leaf in combo}
-        if root_matches(seal0, [leaf for leaf in rest if leaf.event_id not in ids]):
+        if fits({leaf.event_id for leaf in combo}):
             return list(combo)
     return None
 

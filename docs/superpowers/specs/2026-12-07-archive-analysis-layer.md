@@ -132,7 +132,10 @@ complete warehouse, and the manifest's SHA-256 per file makes the copy verifiabl
 - Every export chunk is one `append`, so one snapshot: readers see all of a chunk or none.
   Each snapshot records the watermark it brought the table to
   (`mailroom.export.watermark_us`), so `analyze --snapshots` shows what each snapshot
-  contained, and `--snapshot` or `--as-of` reads the table exactly as it was.
+  contained, and `--snapshot` or `--as-of` reads the table exactly as it was. A pass
+  exports only the seals of hours it has fully exported, so the seals snapshot paired with an
+  events snapshot (the one current until the events table next moved) never covers events
+  that snapshot lacks.
 - Compaction is one copy-on-write `overwrite` of a closed hour. Nothing writes delete files,
   so every snapshot's data is plain Parquet; the reader and the verifier check this and refuse
   a snapshot that has them.
@@ -171,14 +174,16 @@ shard's chain head (a cursor) are written in one logged batch.
 **Late seals.** The hour seal does not list its events (an hour can hold too many ids for one
 row), so the sealer finds late events by subset: rows written (Cassandra `WRITETIME`) after,
 or up to a minute before, the hour seal's read, whose removal makes the rest recompute to the
-hour seal's root and count. Those get a late seal (`seal_no` 1, 2, …) that lists their ids.
+hour seal's root and count. The rows written after the seal are tried first, at any count;
+only when they do not fit is every subset of the right size tried, and only while there are at
+most 4,096 of them. Those get a late seal (`seal_no` 1, 2, …) that lists their ids.
 Hours sealed in the last six hours are re-checked each pass. When no subset fits, the hour no
 longer matches its seal: the sealer reports it and never re-seals.
 
 **Verification** runs the same pure functions three ways: `verify seal` against the live feed,
 and `verify warehouse` against the Parquet files or an Iceberg snapshot. It checks each seal's
-hash, every root, coverage (an event no seal covers fails), seal numbering, and that each
-shard's seals form one chain with no fork.
+hash, every root, coverage (an event no seal covers fails), seal numbering, that no seal
+names a shard outside the feed, and that each shard's seals form one chain with no fork.
 
 ## 5. The analysis model
 
@@ -194,7 +199,10 @@ The views form a small star around one fact table. Each has a stated grain:
 
 Sessions run in UTC, matching the partitions. Typed views keep `date` and `hour` so filters on
 them prune files. A1 to A8 are the design's standard queries (§8.3), adapted to these views;
-tests run each over both sources and check the answers against the generated traffic.
+tests run each over both sources and check the answers against the generated traffic. A3
+picks each document's current stage as the archive does (design §6.5b): the newest
+observation in whole milliseconds, then the later `seq`, so a replayed older stage change does
+not count as the current stage.
 
 ## 6. Trade-offs and known limits
 

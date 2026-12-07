@@ -85,6 +85,25 @@ def test_seal_coverage_shows_a_missing_event(root, source):
     assert q(con, "SELECT count(*) FROM seal_coverage WHERE NOT matches") == [(1,)]
 
 
+def test_a3_takes_the_newest_observation_not_the_last_written():
+    """Regression (PR 5 review): an older stage observation written later (design section 6.5b)
+    became the current stage while stage_at kept the newer time."""
+    import duckdb
+
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute(
+        "CREATE TABLE stage_changes AS SELECT * FROM (VALUES "
+        "('d1', 2, 'review', now() - INTERVAL 2 HOUR, 'contract', current_date), "
+        "('d1', 3, 'archived', now() - INTERVAL 3 HOUR, 'contract', current_date), "  # replayed, older
+        "('d2', 2, 'review', now() - INTERVAL 2 HOUR, 'contract', current_date), "
+        "('d2', 3, 'processing', now() - INTERVAL 2 HOUR, 'contract', current_date)"  # same instant
+        ") AS t(doc_id, seq, to_stage, occurred_at, doc_type, date)"
+    )
+    stuck = {r[0]: r[2] for r in con.execute(QUERIES["A3"][1]).fetchall()}
+    assert stuck == {"d1": "review", "d2": "processing"}  # on an equal instant, the later seq wins
+
+
 def test_views_only_name_datasets_that_exist(tmp_path):
     assert "CREATE OR REPLACE VIEW" not in views_sql(tmp_path)
     path = write_views(tmp_path)

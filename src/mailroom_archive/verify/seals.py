@@ -48,6 +48,11 @@ async def verify_bucket(feed, bucket: str, shards: int = FEED_SHARDS) -> SealVer
     seals = await feed.seals_for_bucket(bucket)
     checks: list[SealCheck] = []
     events = 0
+    for s in seals:
+        if not 0 <= s.shard < shards:  # no feed partition exists to recompute it from
+            checks.append(
+                SealCheck("shard_range", False, s.shard, s.seal_no, f"feed shards are 0..{shards - 1}")
+            )
     for shard in range(shards):
         rows = await feed.read_feed(bucket, shard)
         events += len(rows)

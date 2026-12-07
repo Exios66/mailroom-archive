@@ -13,6 +13,7 @@ from mailroom_archive.export.exporter import TTL_WARN_US, WATERMARK, Exporter
 from mailroom_archive.export.schema import EVENTS, SchemaDrift
 from mailroom_archive.export.sinks import make_sinks
 from mailroom_archive.export.warehouse import MANIFEST, Warehouse, WarehouseLocked, file_sha256
+from mailroom_archive.seal.model import make_seal
 from mailroom_archive.seal.sealer import Sealer
 from mailroom_archive.verify.warehouse import verify_warehouse
 
@@ -175,6 +176,31 @@ async def test_seals_export_and_verify_from_parquet_alone(world):
     assert rep.seal_days >= 1
     v = verify_warehouse(root)
     assert v.ok and v.seals == 16 and v.sealed_hours == 1, failed(v)
+
+
+async def test_warehouse_seal_for_a_shard_outside_the_feed_fails_verify(world):
+    store, feed, blobs, root, t = world
+    b, at = bucket_of_us(t), bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    feed.seals[(b, 16, 0)] = make_seal(
+        bucket=b, shard=16, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=1
+    )
+    await exporter(store, feed, root, at, blobs).run_pass(since_us=t - HOUR_US)
+    assert failed(verify_warehouse(root)) == {"seal_shards"}
+
+
+async def test_seals_wait_until_their_hour_is_exported(world):
+    """Regression (PR 5 review): a seal for an hour past the export cutoff was exported early,
+    so a snapshot could hold seals for events it did not hold yet."""
+    store, feed, blobs, root, t = world
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    await exporter(store, feed, root, t + 2 * MIN, blobs).run_pass(since_us=t - HOUR_US)  # cutoff: t
+    v = verify_warehouse(root)
+    assert v.ok and v.seals == 0, failed(v)
+    await exporter(store, feed, root, at, blobs).run_pass()
+    v = verify_warehouse(root)
+    assert v.ok and v.seals == 16, failed(v)
 
 
 async def test_watermark_near_the_feed_ttl_is_flagged(world):

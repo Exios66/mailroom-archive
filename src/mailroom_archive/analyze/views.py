@@ -173,8 +173,11 @@ ORDER BY t.doc_type, t.outcome""",
         "documents stuck: latest stage not terminal and older than 1 hour",
         """
 WITH latest AS (
-    SELECT doc_id, arg_max(to_stage, seq) AS stage, max(occurred_at) AS stage_at,
-           arg_max(doc_type, seq) AS doc_type
+    -- design 6.5b: the newest observation wins (whole milliseconds), then the later seq
+    SELECT doc_id,
+           arg_max(to_stage, (epoch_ms(occurred_at), seq))    AS stage,
+           arg_max(occurred_at, (epoch_ms(occurred_at), seq)) AS stage_at,
+           arg_max(doc_type, seq)                             AS doc_type
     FROM stage_changes
     WHERE date >= current_date - 30
     GROUP BY doc_id

@@ -78,6 +78,17 @@ def test_find_late_reports_a_mismatch_instead_of_guessing():
     assert find_late(s0, [], ls[:3] + [leaf(7, wt=200)], since_us=0) is None  # one swapped
 
 
+def test_find_late_handles_many_late_rows_without_a_wide_search():
+    """Regression (PR 5 review): more than 16 recent rows made every late seal a mismatch."""
+    early = [leaf(i, wt=100) for i in range(5)]
+    s0 = make_seal(bucket=B, shard=0, seal_no=0, leaves=early, prev_seal=b"", sealed_at_ms=1)
+    late = [leaf(100 + i, wt=5_000) for i in range(30)]
+    assert find_late(s0, [], early + late, since_us=50) == late  # all of them written after the seal
+    near = [leaf(200 + i, wt=900) for i in range(20)]  # written around the seal, one of them late
+    s0n = make_seal(bucket=B, shard=0, seal_no=0, leaves=early + near[1:], prev_seal=b"", sealed_at_ms=1)
+    assert find_late(s0n, [], early + near, since_us=50) == [near[0]]
+
+
 def test_chain_links_detect_fork_and_orphan():
     a = make_seal(bucket=B, shard=0, seal_no=0, leaves=[], prev_seal=b"", sealed_at_ms=1)
     b = make_seal(bucket="2026120615", shard=0, seal_no=0, leaves=[], prev_seal=a.seal_hash, sealed_at_ms=2)
@@ -180,6 +191,17 @@ async def test_altered_feed_row_is_reported_not_resealed(world):
     assert (b, victim.shard) in rep.mismatches and not rep.ok and rep.late_seals == 0
     report = await verify_bucket(feed, b)
     assert not report.ok and any(c.name == "merkle_root" and c.shard == victim.shard for c in report.checks)
+
+
+async def test_seal_for_a_shard_outside_the_feed_is_reported(world):
+    """Regression (PR 5 review): a seal naming shard 16 or more was never checked."""
+    store, feed, t = world
+    b, at = bucket_of_us(t), bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await sealer(feed, at).run_pass(since_us=t)
+    stray = make_seal(bucket=b, shard=16, seal_no=0, leaves=[leaf(1)], prev_seal=b"", sealed_at_ms=at // 1000)
+    feed.seals[(b, 16, 0)] = stray
+    report = await verify_bucket(feed, b)
+    assert not report.ok and any(c.name == "shard_range" and c.shard == 16 for c in report.checks)
 
 
 async def test_chain_continues_across_hours(world):
