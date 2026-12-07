@@ -706,7 +706,7 @@ needed:
 
 | Upstream table | Cursor | Emits |
 |---|---|---|
-| `audit_log` (unified) | global `seq` | `audit_row`; a `node_visit` for each `detail.trace[]` entry; `stage_changed` for each stage transition the trace shows |
+| `audit_log` (unified) | `(timestamp, entry_id)`, re-scanning the last 10 minutes; never `seq`, which a pipeline may count per document (cursor `audit_log_by_time`) | `audit_row`; a `node_visit` for each `detail.trace[]` entry; `stage_changed` for each stage transition the trace shows |
 | `audit_attempts` | none: read by `parent_id` when the parent row or `resumed` addendum is seen (they commit in the same transaction) | `audit_attempt` |
 | `audit_addenda` | `(timestamp, addendum_id)`, re-scanning the last 10 minutes each pass | `audit_addendum`, `correction` for review decisions with field diffs, `relation` for `relations_linked`; a `resumed` addendum's sub-rows are read by `parent_id` |
 | `documents` | `(updated_at, doc_id)`, re-scanning the last 10 minutes | `stage_changed` with `observed: true` and `catalog_snapshot` for each observed revision, preserving scores/provenance even when stage is unchanged; links pending arrivals (§6.4) |
