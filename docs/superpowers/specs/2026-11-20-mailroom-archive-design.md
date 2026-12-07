@@ -1126,7 +1126,8 @@ docs/
 - **End to end:** `e2e-smoke` against `local-mailroom-sandbox` in mock mode.
 - No hosted CI for now (the GitHub Actions workflow was removed): before a merge, run
   `ruff check`, the unit suite and the `single`-profile integration suite locally
-  (`docs/running.md`, "Tests") and quote the results in the pull request.
+  (`docs/running.md`, "Tests"), plus the fault suite on `small` for write-path, spool or
+  session changes, and quote the results in the pull request.
 
 ## 14. Decided and left to the builder
 
