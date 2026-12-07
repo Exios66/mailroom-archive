@@ -54,6 +54,16 @@ def _ts(us: int) -> datetime:
     return datetime.fromtimestamp(us / 1_000_000, tz=UTC)
 
 
+def _older_than_stage(head: Head, occurred_us: int) -> bool:
+    """True when a stage observation predates the current stage (design §6.5b).
+
+    Compared in whole milliseconds, the precision of the stored `stage_at`, so a cached head
+    and one read back from Cassandra decide alike. On an equal millisecond the event the
+    writer sequences later wins.
+    """
+    return head.stage_us is not None and occurred_us // 1000 < head.stage_us // 1000
+
+
 def check_path(path: str) -> None:
     if path in CORRECTABLE_TOP:
         return
@@ -147,11 +157,13 @@ def plan_state(head: Head, ev: EventIn, seq: int) -> tuple[StateUpdate, list[Eve
         p.pipeline_value("matter_id", ev.matter_id)
 
     if ev.kind == Kind.stage_changed:
-        p.fields["stage"] = pl["to_stage"]
-        p.fields["stage_at"] = _ts(ev.occurred_us)
-        for f in ("doc_type", "doc_subclass"):
-            if pl.get(f) is not None:
-                p.pipeline_value(f, pl[f])
+        to_stage = pl["to_stage"]
+        if not _older_than_stage(head, ev.occurred_us):
+            p.fields["stage"] = to_stage
+            p.fields["stage_at"] = _ts(ev.occurred_us)
+            for f in ("doc_type", "doc_subclass"):
+                if pl.get(f) is not None:
+                    p.pipeline_value(f, pl[f])
 
     elif ev.kind == Kind.arrived:
         if pl.get("content_sha256"):

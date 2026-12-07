@@ -344,6 +344,8 @@ class ShardPool:
         )
         if "extracted_data" in f:
             new_head = new_head.replace(extracted_data=json.loads(f["extracted_data"]))
+        if "stage_at" in f:
+            new_head = new_head.replace(stage_us=ev.occurred_us)
         self.caches[shard].put(ev.doc_id, new_head)
 
 

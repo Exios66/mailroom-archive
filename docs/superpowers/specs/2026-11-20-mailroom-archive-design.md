@@ -565,6 +565,14 @@ The archive can override the pipeline (owner's decision).
 - Corrections never flow back into the pipeline. Pushing them upstream is a follow-up that
   needs a pipeline API (§15).
 
+### 6.5b Stage observations arriving out of order
+
+The follower re-reads an overlap window and replays after failures, so a `stage_changed`
+can arrive after a newer one. Every such event is kept in the chain, but it changes the
+current `stage`, `stage_at`, `doc_type` and `doc_subclass` only when it is not older than
+the current `stage_at`. Times are compared in whole milliseconds, the precision of the
+stored `stage_at`; on an equal millisecond the event the writer sequences later wins.
+
 ### 6.6 Hot-path queries (CQL)
 
 ```sql

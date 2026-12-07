@@ -30,6 +30,31 @@ def test_stage_changed_sets_stage_and_type():
     assert "stage_at" in upd.fields
 
 
+T = 1_763_650_000_000_000  # ev()'s occurred_us
+
+
+@pytest.mark.parametrize(
+    "stage_us, applies",
+    [
+        (T - 1_000, True),  # newer observation moves the stage
+        (T + 1_000, False),  # older observation is history only
+        (T, True),  # equal: the later-sequenced event wins
+        (T + 999, True),  # same millisecond as stored: still a tie, later-sequenced wins
+    ],
+    ids=["newer", "older", "equal", "same-millisecond"],
+)
+def test_stage_changed_older_than_current_stage_keeps_stage(stage_us, applies):
+    """Regression (PR 1 review): an older catalog observation must not rewind the stage."""
+    h = head(stage="archived", stage_us=stage_us, doc_type="memo")
+    upd, extra = plan_state(h, ev("stage_changed", {"to_stage": "review", "doc_type": "contract"}), 6)
+    assert extra == []
+    if applies:
+        assert upd.fields["stage"] == "review" and upd.fields["doc_type"] == "contract"
+        assert "stage_at" in upd.fields
+    else:
+        assert not {"stage", "stage_at", "doc_type"} & upd.fields.keys()
+
+
 def test_archive_correction_overrides_and_records_seq():
     upd, _ = plan_state(
         head(doc_type="contract"),

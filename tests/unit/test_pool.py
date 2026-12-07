@@ -21,7 +21,7 @@ def ev(doc_id, kind, payload=None, ref="r", **kw):
         actor="a",
         source="s",
         source_ref=ref,
-        occurred_us=1_763_650_000_000_000,
+        occurred_us=kw.pop("occurred_us", 1_763_650_000_000_000),
         payload=payload or {},
         **kw,
     )
@@ -200,3 +200,21 @@ async def test_malformed_payload_rejected_before_any_write(pool, fake_store):
     with pytest.raises(EventRejected):
         await pool.submit_batch([ev("d", "stage_changed", {"doc_type": "x"}, ref="bad")])
     assert fake_store.idem == {} and fake_store.timeline_sync("d") == []
+
+
+async def test_older_stage_observation_is_kept_as_history_without_rewinding_stage(pool, fake_store):
+    """Regression (PR 1 review): the cached head and the stored head both carry the stage time."""
+    t = 1_763_650_000_000_000
+    newer = ev("d", "stage_changed", {"to_stage": "archived"}, ref="new", occurred_us=t + 60_000_000)
+    older = ev("d", "stage_changed", {"to_stage": "review"}, ref="old", occurred_us=t)
+    await pool.submit_batch([newer])
+    await pool.submit_batch([older])  # cached head
+    assert [e.source_ref for e in fake_store.timeline_sync("d")] == ["new", "old"]
+    assert fake_store.statics["d"]["stage"] == "archived"
+    cold = ShardPool(fake_store, None, shards=8, retry_delays=NO_WAIT)
+    await cold.start()
+    try:
+        await cold.submit_batch([ev("d", "stage_changed", {"to_stage": "review"}, ref="old2", occurred_us=t)])
+    finally:
+        await cold.stop()
+    assert fake_store.statics["d"]["stage"] == "archived"
