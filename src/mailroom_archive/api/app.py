@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
+import structlog
 from fastapi import Depends, FastAPI, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
@@ -16,12 +17,16 @@ from ..settings import Settings
 from ..spool import Spool
 from ..store.arrivals import ArrivalStore
 from ..store.feed import FeedStore
-from ..store.session import StoreUnavailable, connect, quorum_probe
+from ..store.migrations import require_current
+from ..store.schema import CassandraMigrationStore
+from ..store.session import DRIVER_OUTAGES, StoreUnavailable, connect, quorum_probe
 from ..store.timeline import TimelineStore
 from ..writer.pool import EventRejected, IdempotencyConflict, ShardPool
 from . import routes_events, routes_read
 from .auth import require_read
 from .metrics import Metrics
+
+log = structlog.get_logger()
 
 
 @dataclass
@@ -39,6 +44,13 @@ def cassandra_deps(settings: Settings) -> Deps:
     session = connect(
         settings.cassandra_hosts, username=settings.cassandra_username, password=settings.cassandra_password
     )
+    try:  # refuse to serve against a keyspace that misses a migration this code relies on
+        require_current(CassandraMigrationStore(session, settings.keyspace))
+    except DRIVER_OUTAGES as e:  # no quorum yet: start anyway and spool, as for any outage
+        log.warning("schema_check_skipped", error=str(e))
+    except BaseException:
+        session.cluster.shutdown()
+        raise
 
     ready = quorum_probe(session, settings.keyspace)
     settings.data_dir.mkdir(parents=True, exist_ok=True)
