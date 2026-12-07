@@ -18,7 +18,8 @@ UTC: partitions and buckets are UTC, so `date_trunc` and `::DATE` agree with the
 Two sources give the same views. `parquet` reads the files the manifest lists, each named
 under `archive_root`, so the SQL works unchanged on any copy of the folder (change
 `archive_root`); a part being replaced is left out once its replacement has landed, so a
-compaction never shows its rows twice. `iceberg` reads one
+compaction never shows its rows twice, and events and seals are listed from one manifest
+version, retried if a writer saved a new one meanwhile. `iceberg` reads one
 Iceberg snapshot: pyiceberg plans the snapshot's data files and the views read exactly those,
 so a session sees one consistent table state, and `--snapshot` or `--as-of` travels back in
 time. Planning in Python needs no DuckDB extension; DuckDB's own `iceberg_scan` works on the
@@ -27,6 +28,7 @@ same tables where that extension can be installed.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,30 +53,58 @@ def _rooted(rels: list[str]) -> str:
     return "[" + ", ".join(f"getvariable('archive_root') || {_root_literal('/' + r)}" for r in rels) + "]"
 
 
-def manifest_files(root: Path, dataset: str) -> list[str]:
-    """The parts of one dataset that hold its rows now, from the manifest: during a replacement
-    (or after a crash in one) the manifest lists both the new part and the parts it replaces,
-    and a glob would also see both, so the replaced parts are left out once the new one exists.
-    Files missing from disk are left out too (verify reports them)."""
-    import json
+MANIFEST_READ_ATTEMPTS = 5
 
+
+class ManifestBusy(RuntimeError):
+    """The manifest changed on every attempt to list its parts: a writer is busy; run again."""
+
+
+def manifest_parts(root: Path) -> dict[str, list[str]]:
+    """The parts that hold each dataset's rows now, all from one manifest version.
+
+    The files are checked against the manifest they were listed from: a replacement can land,
+    delete the parts it replaces and save a new manifest while the files are checked, and a
+    listing from the older manifest would then drop that partition without a word. So the
+    manifest is read again after the check, and the listing is retried until it is unchanged
+    (`ManifestBusy` after `MANIFEST_READ_ATTEMPTS`). Events and seals come from the same
+    version, so the views never pair new seals with older events."""
     from ..export.warehouse import MANIFEST
 
     path = Path(root) / MANIFEST
-    if not path.exists():
-        return []
-    m = json.loads(path.read_text())
+    for _ in range(MANIFEST_READ_ATTEMPTS):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        parts = _live_parts(Path(root), json.loads(raw))
+        try:
+            again = path.read_bytes()
+        except FileNotFoundError:
+            again = None
+        if again == raw:
+            return parts
+    raise ManifestBusy(
+        f"{path} changed {MANIFEST_READ_ATTEMPTS} times while its parts were listed; run again"
+    )
+
+
+def _live_parts(root: Path, m: dict) -> dict[str, list[str]]:
+    """One manifest's parts by dataset. During a replacement (or after a crash in one) the
+    manifest lists both the new part and the parts it replaces, and a glob would also see both,
+    so the replaced parts are left out once the new one exists. Files missing from disk are left
+    out too (verify reports them)."""
     superseded = {
         old
         for new, olds in m.get("replacing", {}).items()
-        if new in m["files"] and (Path(root) / new).exists()
+        if new in m["files"] and (root / new).exists()
         for old in olds
     }
-    return sorted(
-        r
-        for r, f in m["files"].items()
-        if f["dataset"] == dataset and r not in superseded and (Path(root) / r).exists()
-    )
+    parts: dict[str, list[str]] = {}
+    for r, f in sorted(m["files"].items()):
+        if r not in superseded and (root / r).exists():
+            parts.setdefault(f["dataset"], []).append(r)
+    return parts
 
 
 def _events_iceberg(files: list[str]) -> str:
@@ -376,7 +406,8 @@ def views_sql(
         "SET TimeZone = 'UTC';",
     ]
     if source == "parquet":
-        events, seals = manifest_files(root, "events"), manifest_files(root, "seals")
+        found = manifest_parts(root)
+        events, seals = found.get("events", []), found.get("seals", [])
         has_events, has_seals = bool(events), bool(seals)
         parts += [
             "-- Point at another copy (for example an S3 prefix with httpfs) by changing archive_root.",

@@ -289,3 +289,90 @@ async def test_parquet_views_count_a_part_being_replaced_once(tmp_path, monkeypa
         wh.replace("events", old, partition, wh.read(old))
     assert len(list((tmp_path / "events").rglob("*.parquet"))) == 3  # both generations on disk
     assert q(connect(tmp_path, "parquet"), "SELECT count(*) FROM events") == [(36,)]
+
+
+def _serve_stale_manifest_once(monkeypatch, root, stale: bytes) -> None:
+    """The first read of root's manifest returns `stale`: a writer saved a new manifest right
+    after the reader read it."""
+    from pathlib import Path
+
+    from mailroom_archive.export.warehouse import MANIFEST
+
+    real_bytes, real_text, served = Path.read_bytes, Path.read_text, []
+
+    def stale_first(self):
+        if self.name == MANIFEST and self.parent == root and not served:
+            served.append(self)
+            return True
+        return False
+
+    monkeypatch.setattr(Path, "read_bytes", lambda self: stale if stale_first(self) else real_bytes(self))
+    monkeypatch.setattr(
+        Path,
+        "read_text",
+        lambda self, *a, **k: stale.decode() if stale_first(self) else real_text(self, *a, **k),
+    )
+
+
+async def test_a_compaction_while_parts_are_listed_is_retried_not_dropped(tmp_path, monkeypatch):
+    """Regression (PR 5 second review): a listing from the manifest read before a compaction
+    finished saw the replaced parts deleted and dropped the partition without a word."""
+    from mailroom_archive.export.warehouse import MANIFEST, Warehouse
+
+    store, blobs = FakeStore(), FakeBlobs()
+    feed, t, minute = FakeFeed(store), now_us(), 60_000_000
+    for at, prefix in [(t + 3 * minute, "doc"), (t + 4 * minute, "later")]:
+        await write_docs(store, 3, blobs=blobs, prefix=prefix)
+        await Exporter(
+            feed, store, make_sinks(tmp_path, "parquet"), blobs=blobs, clock=lambda at=at: at
+        ).run_pass(since_us=t - HOUR_US)
+    before = (tmp_path / MANIFEST).read_bytes()
+    wh = Warehouse(tmp_path)
+    old = wh.files("events")
+    partition = dict(p.split("=", 1) for p in old[0].rsplit("/", 1)[0].split("/")[1:])
+    wh.replace("events", old, partition, wh.read(old))
+    _serve_stale_manifest_once(monkeypatch, tmp_path, before)
+    assert q(connect(tmp_path, "parquet"), "SELECT count(*) FROM events") == [(36,)]
+
+
+async def test_events_and_seals_are_listed_from_one_manifest_version(tmp_path, monkeypatch):
+    """Regression (PR 5 second review): events and seals were listed from two manifest reads, so
+    an export between them paired new seals with older events and coverage failed."""
+    from analysis_data import advance_ingest_clock
+
+    from mailroom_archive.export.warehouse import MANIFEST
+
+    store, blobs = FakeStore(), FakeBlobs()
+    feed, t = FakeFeed(store), now_us()
+    before = None
+    for prefix in ["doc", "later"]:
+        await write_docs(store, 3, blobs=blobs, prefix=prefix)
+        at = bucket_end_us(bucket_of_us(now_us())) + HOUR_US
+        await Sealer(feed, clock=lambda at=at: at).run_pass(since_us=t)
+        await Exporter(
+            feed, store, make_sinks(tmp_path, "parquet"), blobs=blobs, clock=lambda at=at: at
+        ).run_pass(since_us=t - HOUR_US)
+        before = before or (tmp_path / MANIFEST).read_bytes()
+        advance_ingest_clock(HOUR_US)
+    _serve_stale_manifest_once(monkeypatch, tmp_path, before)
+    con = connect(tmp_path, "parquet")
+    assert q(con, "SELECT bool_and(matches) FROM seal_coverage") == [(True,)]
+    assert q(con, "SELECT count(*) FROM events") == [(36,)]
+
+
+def test_a_manifest_that_keeps_changing_stops_the_listing(tmp_path, monkeypatch):
+    """A writer that saves on every attempt makes the listing fail loudly, never return parts
+    from a manifest that was already replaced."""
+    from itertools import count
+    from pathlib import Path
+
+    from mailroom_archive.analyze.views import ManifestBusy
+    from mailroom_archive.export.warehouse import MANIFEST
+
+    (tmp_path / MANIFEST).write_text("{}")
+    version = count()
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda self: json.dumps({"files": {}, "v": next(version)}).encode()
+    )
+    with pytest.raises(ManifestBusy):
+        views_sql(tmp_path)

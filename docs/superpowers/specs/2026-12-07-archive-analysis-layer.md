@@ -135,7 +135,9 @@ warehouse/archive/
   never in the Iceberg output's folder. No crash can leave a listed file missing, so one that
   is missing was removed by something else: it moves to the manifest's `lost` list, logged
   at error level, and `verify` fails `files_present` until a person restores the file (the
-  next pass adopts it) or removes its `lost` entry.
+  next pass takes it back only if its size, rows and SHA-256 match the lost record; a file that
+  differs stays foreign) or removes its `lost` entry. Each directory a write creates is synced
+  into its parent, so a crash cannot lose a listed part's folder entry.
 - Compaction: a closed hour (past the re-scan and reconcile windows) written as several parts
   becomes one sorted file. It reads the hour in memory, so hours over 512 MiB stay in parts
   and are counted as `compaction_skipped`.
@@ -252,7 +254,10 @@ The views form a small star around one fact table. Each has a stated grain:
 | `seal_coverage` | check: sealed counts against exported events; matches when the sealed count lies between the feed rows and the feed rows plus the backfilled ones | `(bucket, shard)` |
 
 Sessions run in UTC, matching the partitions. Typed views keep `date` and `hour` so filters on
-them prune files. A1 to A8 are the design's standard queries (§8.3), adapted to these views;
+them prune files. Parquet views list events and seals from one manifest version, read again
+after the files are checked and retried while a writer keeps saving it (an error after five
+changed reads), so a compaction landing mid-listing never drops a partition and new seals are
+never paired with older events; an Iceberg session reads one pair of snapshots. A1 to A8 are the design's standard queries (§8.3), adapted to these views;
 tests run each over both sources and check the answers against the generated traffic. A1
 counts arrivals by when they happened, as the design says; A1b, added here, counts them by
 archive ingest time, so a backlog replayed late shows as current load. A3
