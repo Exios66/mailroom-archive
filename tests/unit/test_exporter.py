@@ -1,0 +1,320 @@
+"""The feed exporter and the warehouse: incremental, idempotent, reconciled, recoverable."""
+
+import json
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from analysis_data import now_us, write_docs
+from fakes import FakeBlobs, FakeFeed, FakeStore
+
+from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
+from mailroom_archive.export.exporter import TTL_WARN_US, WATERMARK, Exporter
+from mailroom_archive.export.schema import EVENTS, SchemaDrift
+from mailroom_archive.export.sinks import make_sinks
+from mailroom_archive.export.warehouse import MANIFEST, Warehouse, WarehouseLocked, file_sha256
+from mailroom_archive.seal.sealer import Sealer
+from mailroom_archive.verify.warehouse import verify_warehouse
+
+MIN = 60_000_000
+
+
+@pytest.fixture
+async def world(tmp_path):
+    store = FakeStore()
+    blobs = FakeBlobs()
+    await write_docs(store, 6, blobs=blobs)
+    return store, FakeFeed(store), blobs, tmp_path / "wh", now_us()
+
+
+def exporter(store, feed, root, at, blobs=None, fmt="parquet"):
+    return Exporter(feed, store, make_sinks(root, fmt), blobs=blobs, clock=lambda: at)
+
+
+def table(root):
+    files = [
+        root / r
+        for r, f in json.loads((root / MANIFEST).read_text())["files"].items()
+        if f["dataset"] == "events"
+    ]
+    rows = []
+    for f in files:
+        rows += pq.ParquetFile(f).read().to_pylist()
+    return rows
+
+
+def failed(rep):
+    return {c.name for c in rep.checks if not c.ok}
+
+
+async def test_exports_every_event_once_and_verifies(world):
+    store, feed, blobs, root, t = world
+    rep = await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    rows = table(root)
+    assert rep.events_written == len(rows) == 36 and rep.backfilled == 0 and rep.ok
+    assert {(r["doc_id"], r["seq"]) for r in rows} == {(f"doc-{i}", s) for i in range(6) for s in range(1, 7)}
+    assert int(feed.cursors[WATERMARK]) == t + 8 * MIN  # now minus the 2-minute settle
+    assert all(not r["feed_backfilled"] for r in rows)
+    v = verify_warehouse(root)
+    assert v.ok and v.events == 36 and v.documents == 6, failed(v)
+
+
+async def test_rerun_and_overlap_write_nothing_twice(world):
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 3 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    files = set(json.loads((root / MANIFEST).read_text())["files"])
+    # the next pass re-scans the 5 minutes before the watermark, so it sees every event again
+    rep = await exporter(store, feed, root, t + 4 * MIN, blobs).run_pass()
+    assert rep.events_written == 0 and rep.already_exported == 36
+    assert set(json.loads((root / MANIFEST).read_text())["files"]) == files
+
+
+async def test_events_not_yet_settled_wait_for_the_next_pass(world):
+    store, feed, blobs, root, t = world
+    rep = await exporter(store, feed, root, t + MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.events_written == 0  # written less than 2 minutes before "now"
+    rep = await exporter(store, feed, root, t + 3 * MIN, blobs).run_pass()
+    assert rep.events_written == 36
+
+
+async def test_lost_feed_row_is_backfilled_from_the_timeline(world):
+    store, feed, blobs, root, t = world
+    lost = store.feed_rows[8]
+    feed.dropped.add(lost.event_id)
+    rep = await exporter(store, feed, root, t + 2 * HOUR_US, blobs).run_pass(since_us=t - HOUR_US)
+    row = next(r for r in table(root) if r["event_id"] == str(lost.event_id))
+    assert rep.backfilled == 1 and row["feed_backfilled"]
+    hour = next(r for r in rep.reconcile if r.bucket == lost.bucket)
+    assert hour.warehouse_only == 1 and hour.unexplained == 0 and rep.ok
+    v = verify_warehouse(root)
+    assert v.ok and v.events_without_feed_row == 1
+
+
+async def test_feed_rows_visible_after_their_window_are_repaired_by_reconciliation(world):
+    store, feed, blobs, root, t = world
+    late = [r for r in store.feed_rows if r.doc_id == "doc-5"]
+    feed.hidden.update(r.event_id for r in late)  # doc-5's feed writes were still in flight
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert "doc-5" not in {r["doc_id"] for r in table(root)}
+    feed.hidden.clear()
+    # long past the re-scan window, with no new traffic on doc-5
+    rep = await exporter(store, feed, root, bucket_end_us(late[0].bucket) + 3 * MIN, blobs).run_pass()
+    hour = next(r for r in rep.reconcile if r.bucket == late[0].bucket)
+    assert hour.repaired == 6 and hour.unexplained == 0 and rep.ok
+    rows = [r for r in table(root) if r["doc_id"] == "doc-5"]
+    assert len(rows) == 6 and not any(r["feed_backfilled"] for r in rows)
+    assert verify_warehouse(root).ok
+
+
+async def test_row_backfilled_before_its_feed_row_appeared_still_verifies_against_seals(world):
+    """An event whose own feed row was in flight is backfilled (its document was touched by
+    other rows); once the row lands and is sealed, the warehouse must still verify."""
+    store, feed, blobs, root, t = world
+    late = next(r for r in store.feed_rows if r.doc_id == "doc-5" and r.seq == 6)
+    feed.hidden.add(late.event_id)
+    rep = await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.backfilled == 1
+    feed.hidden.clear()
+    at = bucket_end_us(late.bucket) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    await exporter(store, feed, root, at, blobs).run_pass()
+    v = verify_warehouse(root)
+    assert v.ok and v.events_without_feed_row == 1, failed(v)
+
+
+async def test_altered_feed_row_is_flagged_and_timeline_wins(world):
+    store, feed, blobs, root, t = world
+    victim = store.feed_rows[2]
+    feed.tamper(victim.event_id, event_hash=b"\x01" * 32)
+    rep = await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.feed_mismatch == 1 and not rep.ok
+    row = next(r for r in table(root) if r["event_id"] == str(victim.event_id))
+    assert row["event_hash"] != "01" * 32
+
+
+async def test_spilled_payload_is_exported_from_the_blob_store(tmp_path):
+    store, blobs = FakeStore(), FakeBlobs()
+    from analysis_data import doc_events
+
+    from mailroom_archive.writer.pool import ShardPool
+
+    pool = ShardPool(store, None, shards=2, retry_delays=(0, 0, 0), blobs=blobs)
+    await pool.start()
+    ev = doc_events("big", 0)[0].model_copy(update={"payload": {"note": "x" * 20_000, "channel": "upload"}})
+    await pool.submit_batch([ev])
+    await pool.stop()
+    t = now_us()
+    await exporter(store, FakeFeed(store), tmp_path, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    (row,) = table(tmp_path)
+    assert row["payload_ref"] and len(row["payload"]) > 20_000
+    assert verify_warehouse(tmp_path).ok
+
+
+async def test_parts_of_a_closed_hour_are_compacted(world):
+    store, feed, blobs, root, t = world
+    ex = await exporter(store, feed, root, t + 3 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    await write_docs(store, 3, prefix="later", blobs=blobs)  # more traffic, same hour
+    await exporter(store, feed, root, now_us() + 3 * MIN, blobs).run_pass()
+    hour_parts = [r for r in json.loads((root / MANIFEST).read_text())["files"] if r.startswith("events/")]
+    assert len(hour_parts) >= 2 and ex.compacted_hours == 0
+    rep = await exporter(store, feed, root, bucket_end_us(bucket_of_us(t)) + 8 * HOUR_US, blobs).run_pass()
+    files = [r for r in json.loads((root / MANIFEST).read_text())["files"] if r.startswith("events/")]
+    assert rep.compacted_hours >= 1 and len(files) <= len(hour_parts) - 1
+    rows = table(root)
+    assert len(rows) == 54 == len({(r["doc_id"], r["seq"]) for r in rows})
+    keys = [(r["doc_id"], r["seq"]) for r in pq.ParquetFile(root / files[0]).read().to_pylist()]
+    assert keys == sorted(keys)  # sorted by (doc_id, seq) for pruning
+    assert verify_warehouse(root).ok
+
+
+async def test_seals_export_and_verify_from_parquet_alone(world):
+    store, feed, blobs, root, t = world
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    rep = await exporter(store, feed, root, at, blobs).run_pass(since_us=t - HOUR_US)
+    assert rep.seal_days >= 1
+    v = verify_warehouse(root)
+    assert v.ok and v.seals == 16 and v.sealed_hours == 1, failed(v)
+
+
+async def test_watermark_near_the_feed_ttl_is_flagged(world):
+    store, feed, blobs, root, t = world
+    feed.cursors[WATERMARK] = str(t - TTL_WARN_US - HOUR_US)
+    rep = await exporter(store, feed, root, t, blobs).run_pass()
+    assert rep.ttl_risk and not rep.ok
+
+
+async def test_second_exporter_on_the_same_root_is_refused(tmp_path):
+    a, b = Warehouse(tmp_path), Warehouse(tmp_path)
+    with a.lock():
+        with pytest.raises(WarehouseLocked):
+            with b.lock():
+                pass
+
+
+# ---- schema and drift --------------------------------------------------------------------
+
+
+async def test_every_file_carries_the_schema_and_its_version(world):
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    manifest = json.loads((root / MANIFEST).read_text())
+    for rel in manifest["files"]:
+        if rel.startswith("events/"):
+            s = pq.read_schema(root / rel)
+            assert s.remove_metadata().equals(EVENTS.remove_metadata())
+            assert s.metadata[b"mailroom_archive.schema_version"] == b"1"
+    assert manifest["datasets"]["events"] == {"schema_version": 1}
+
+
+async def test_exporter_refuses_a_dataset_written_with_another_schema_version(world):
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    m = json.loads((root / MANIFEST).read_text())
+    m["datasets"]["events"]["schema_version"] = 2
+    (root / MANIFEST).write_text(json.dumps(m))
+    with pytest.raises(SchemaDrift):
+        await exporter(store, feed, root, t + 20 * MIN, blobs).run_pass()
+
+
+async def test_foreign_or_drifted_file_is_not_adopted_and_fails_verify(world):
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    rel = next(r for r in json.loads((root / MANIFEST).read_text())["files"] if r.startswith("events/"))
+    tbl = pq.ParquetFile(root / rel).read()
+    drifted = tbl.drop_columns(["feed_backfilled"])  # someone's ad-hoc writer, an older schema
+    pq.write_table(drifted, (root / rel).parent / "part-foreign.parquet")
+    rep = await exporter(store, feed, root, t + 20 * MIN, blobs).run_pass()
+    assert rep.recovered["parquet"]["foreign"] == 1 and rep.recovered["parquet"]["adopted"] == 0
+    assert "files_listed" in failed(verify_warehouse(root))
+
+
+# ---- crash recovery and tamper evidence ---------------------------------------------------
+
+
+async def test_recovery_adopts_unlisted_parts_drops_missing_and_clears_temp(world):
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    m = json.loads((root / MANIFEST).read_text())
+    rel = next(r for r in m["files"] if r.startswith("events/"))
+    del m["files"][rel]  # crash after the rename, before the manifest write
+    m["files"]["events/date=2000-01-01/hour=00/part-gone.parquet"] = dict(
+        m["files"].get(rel, {}), dataset="events"
+    )
+    (root / MANIFEST).write_text(json.dumps(m))
+    (root / rel).parent.joinpath(".part-x.parquet.tmp").write_bytes(b"partial")
+    rep = await exporter(store, feed, root, t + 11 * MIN, blobs).run_pass()
+    assert rep.recovered["parquet"] == {"dropped": 1, "adopted": 1, "temp_removed": 1, "foreign": 0}
+    assert rep.events_written == 0 and verify_warehouse(root).ok
+
+
+async def test_verify_catches_an_edited_file_and_an_edited_row(world):
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    m = json.loads((root / MANIFEST).read_text())
+    rel = next(r for r in m["files"] if r.startswith("events/"))
+    rows = pq.ParquetFile(root / rel).read().to_pylist()
+    rows[0]["payload"] = '{"edited":true}'
+    pq.write_table(pa.Table.from_pylist(rows, schema=EVENTS), root / rel)
+    assert "files_unaltered" in failed(verify_warehouse(root))
+    # an editor who also rewrites the manifest still fails the recomputed hashes
+    m["files"][rel]["sha256"] = file_sha256(root / rel)
+    m["files"][rel]["bytes"] = (root / rel).stat().st_size
+    (root / MANIFEST).write_text(json.dumps(m))
+    assert failed(verify_warehouse(root)) == {"payload_hash"}
+
+
+async def test_verify_catches_a_relinked_row_whose_own_hash_was_recomputed(world):
+    """A forger who changes a row's prev_hash and recomputes its event_hash passes the row's
+    own hash check; the next row's link still breaks."""
+    from mailroom_archive.core.hashing import event_hash
+
+    store, feed, blobs, root, t = world
+    await exporter(store, feed, root, t + 10 * MIN, blobs).run_pass(since_us=t - HOUR_US)
+    m = json.loads((root / MANIFEST).read_text())
+    rel = next(r for r in m["files"] if r.startswith("events/"))
+    rows = pq.ParquetFile(root / rel).read().to_pylist()
+    r = next(x for x in rows if x["doc_id"] == "doc-0" and x["seq"] == 3)
+    r["prev_hash"] = "00" * 32
+    r["event_hash"] = event_hash(
+        doc_id=r["doc_id"],
+        seq=r["seq"],
+        kind=r["kind"],
+        occurred_us=r["occurred_us"],
+        actor=r["actor"],
+        source=r["source"],
+        source_ref=r["source_ref"],
+        payload_sha256=bytes.fromhex(r["payload_sha256"]),
+        prev_hash=bytes(32),
+    ).hex()
+    pq.write_table(pa.Table.from_pylist(rows, schema=EVENTS), root / rel)
+    m["files"][rel].update(sha256=file_sha256(root / rel), bytes=(root / rel).stat().st_size)
+    (root / MANIFEST).write_text(json.dumps(m))
+    assert failed(verify_warehouse(root)) == {"prev_link"}
+
+
+def test_dedupe_keeps_the_row_that_came_from_the_feed():
+    from mailroom_archive.export.sinks import dedupe_sorted
+
+    base = {f.name: None for f in EVENTS}
+    base.update(
+        doc_id="d",
+        seq=1,
+        event_id="e",
+        feed_shard=0,
+        kind="annotation",
+        actor="a",
+        source="s",
+        source_ref="r",
+        occurred_us=1,
+        occurred_at=1,
+        ingested_at=1,
+        payload_sha256="",
+        prev_hash="",
+        event_hash="h",
+    )
+    feed_row = dict(base, feed_backfilled=False, stage="feed")
+    timeline_row = dict(base, feed_backfilled=True, stage="from-timeline")
+    for rows in ([feed_row, timeline_row], [timeline_row, feed_row]):  # whichever part came first
+        out = dedupe_sorted(pa.Table.from_pylist(rows, schema=EVENTS)).to_pylist()
+        assert [(r["stage"], r["feed_backfilled"]) for r in out] == [("feed", False)]

@@ -1,7 +1,7 @@
 """Runtime settings, all from MAILROOM_ARCHIVE_* environment variables."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     shards: int = 64
     queue_size: int = 2000
+    warehouse_dir: Path = Path("./warehouse")
+    export_format: Literal["parquet", "iceberg", "both"] = "both"
 
     @field_validator("cassandra_hosts", mode="before")
     @classmethod
@@ -32,3 +34,8 @@ class Settings(BaseSettings):
     @property
     def blob_dir(self) -> Path:
         return self.data_dir / "blobs"
+
+    @property
+    def warehouse_root(self) -> Path:
+        """One warehouse root per keyspace, so simulations never mix with real traffic."""
+        return self.warehouse_dir / self.keyspace

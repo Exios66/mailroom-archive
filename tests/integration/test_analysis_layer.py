@@ -1,0 +1,98 @@
+"""The analysis layer against real Cassandra: feed windows, seals, and the full path from the
+shard writer through sealing and export to a warehouse that verifies on its own."""
+
+import secrets
+import uuid
+
+import pytest
+from analysis_data import now_us, write_docs
+from cassandra_fixtures import PROFILE
+
+from mailroom_archive.blobs import FsBlobStore
+from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of, bucket_of_us
+from mailroom_archive.core.ids import event_id_us
+from mailroom_archive.export.exporter import Exporter
+from mailroom_archive.export.sinks import make_sinks
+from mailroom_archive.seal.model import Leaf, make_seal
+from mailroom_archive.seal.sealer import Sealer, head_cursor
+from mailroom_archive.store.feed import FeedStore, max_timeuuid, min_timeuuid
+from mailroom_archive.store.schema import apply_schema
+from mailroom_archive.store.timeline import TimelineStore
+from mailroom_archive.verify import verify_bucket
+from mailroom_archive.verify.warehouse import sources_agree, verify_warehouse
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture(scope="module")
+def own_ks(ks_session):
+    """A keyspace of its own: export and seal passes read whole feed hours and the cursors."""
+    name = "it_an_" + secrets.token_hex(4)
+    apply_schema(ks_session, name, PROFILE)
+    yield name
+    ks_session.execute(f"DROP KEYSPACE IF EXISTS {name}", timeout=60)
+
+
+def test_timeuuid_bounds_take_exactly_one_microsecond(ks_session, own_ks):
+    """Cassandra's timeuuid order: our bounds must include every uuid of a microsecond
+    (any clock_seq and node) and nothing either side."""
+    ks_session.execute(f"CREATE TABLE IF NOT EXISTS {own_ks}.probe (p int, id timeuuid, PRIMARY KEY (p, id))")
+    import random
+
+    rng = random.Random(7)
+    ids = [uuid.uuid1(node=rng.getrandbits(48), clock_seq=rng.getrandbits(14)) for _ in range(400)]
+    for u in ids:
+        ks_session.execute(f"INSERT INTO {own_ks}.probe (p, id) VALUES (0, %s)", (u,))
+    for u in rng.sample(ids, 60):
+        us = event_id_us(u)
+        got = [
+            r["id"]
+            for r in ks_session.execute(
+                f"SELECT id FROM {own_ks}.probe WHERE p = 0 AND id >= %s AND id <= %s",
+                (min_timeuuid(us), max_timeuuid(us)),
+            )
+        ]
+        assert u in got and all(event_id_us(g) == us for g in got)
+
+
+async def test_seal_and_chain_head_round_trip(ks_session, own_ks):
+    feed = FeedStore(ks_session, own_ks)
+    leaves = [Leaf(uuid.uuid1(), bytes([i]) * 32) for i in range(3)]
+    s0 = make_seal(
+        bucket="2026010100", shard=5, seal_no=0, leaves=leaves[:2], prev_seal=b"", sealed_at_ms=1234567
+    )
+    s1 = make_seal(
+        bucket="2026010100", shard=5, seal_no=1, leaves=leaves[2:], prev_seal=s0.seal_hash, sealed_at_ms=99
+    )
+    await feed.write_seal(s0, head_cursor=head_cursor(5))
+    await feed.write_seal(s1, head_cursor=head_cursor(5))
+    assert await feed.seals_for_bucket("2026010100") == [s0, s1]  # every field, the hash included
+    assert await feed.seals_for_day(20260101) == [s0, s1]
+    assert (await feed.get_cursor(head_cursor(5))).endswith(s1.seal_hash.hex())
+
+
+async def test_write_seal_export_and_verify_end_to_end(ks_session, own_ks, tmp_path):
+    store, feed = TimelineStore(ks_session, own_ks), FeedStore(ks_session, own_ks)
+    blobs = FsBlobStore(tmp_path / "blobs")
+    t = now_us()
+    await write_docs(store, 12, blobs=blobs, sim_run_id="it-run")
+    rows = [r for s in range(16) for r in await feed.read_feed(bucket_of_us(t), s)]
+    last = max(rows, key=lambda r: event_id_us(r.event_id))
+    if bucket_of(last.event_id) != bucket_of_us(t):
+        pytest.skip("traffic straddled an hour boundary; rerun")
+    assert len(rows) == 72
+
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    seal_rep = await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    assert seal_rep.ok and seal_rep.events_sealed == 72
+    assert (await verify_bucket(feed, bucket_of_us(t))).ok
+
+    root = tmp_path / "wh"
+    rep = await Exporter(feed, store, make_sinks(root, "both"), blobs=blobs, clock=lambda: at).run_pass(
+        since_us=t - HOUR_US
+    )
+    assert rep.ok and rep.events_written == 72 and rep.backfilled == 0
+    for source in ("parquet", "iceberg"):
+        v = verify_warehouse(root, source)
+        assert v.ok and v.events == 72 and v.seals == 16, (source, [c for c in v.checks if not c.ok])
+    assert sources_agree(root).ok

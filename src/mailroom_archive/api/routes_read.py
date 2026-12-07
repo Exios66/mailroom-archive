@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
+from ..core.buckets import bucket_start_us
 from ..core.kinds import Kind
 from ..core.models import StoredEvent
 from ..core.state import CORRECTABLE_TOP, Head
-from ..verify import VerifyReport, verify_events
+from ..verify import SealVerifyReport, VerifyReport, verify_bucket, verify_events
 from .auth import require_read
 from .routes_events import blob_response
 
@@ -113,6 +115,28 @@ async def verify_doc(doc_id: str, request: Request) -> VerifyReport:
             "archive_verify_failed",
             doc_id=doc_id,
             failed=[(c.name, c.seq) for c in report.checks if not c.ok],
+        )
+    return report
+
+
+@router.get("/v1/verify/seal/{bucket}", response_model=SealVerifyReport)
+async def verify_seal(bucket: str, request: Request) -> SealVerifyReport:
+    st = request.app.state
+    try:
+        if not re.fullmatch(r"\d{10}", bucket):
+            raise ValueError(bucket)
+        bucket_start_us(bucket)
+    except ValueError as e:
+        raise HTTPException(422, "bucket must be YYYYMMDDHH (UTC)") from e
+    if st.deps.feed is None:
+        raise HTTPException(503, "feed store not configured")
+    report = await verify_bucket(st.deps.feed, bucket)
+    if not report.ok:
+        st.metrics.verify_failures.inc()
+        log.warning(
+            "archive_verify_failed",
+            bucket=bucket,
+            failed=[(c.name, c.shard, c.seal_no) for c in report.checks if not c.ok],
         )
     return report
 

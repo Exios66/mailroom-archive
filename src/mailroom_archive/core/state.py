@@ -36,6 +36,7 @@ class Head:
     extracted_data: dict | None = None
     overrides: dict[str, int] = field(default_factory=dict)
     audit_entry_hash: bytes | None = None
+    sim_run_id: str | None = None  # read for export; never planned or changed by events
 
     @classmethod
     def empty(cls) -> Head:

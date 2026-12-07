@@ -3,10 +3,15 @@
 import asyncio
 import hashlib
 import json
+import time
 from collections import defaultdict
+from dataclasses import replace
 
+from mailroom_archive.core.ids import event_id_us
 from mailroom_archive.core.models import StoredEvent
 from mailroom_archive.core.state import Head, StateUpdate
+from mailroom_archive.seal.model import Seal
+from mailroom_archive.store.feed import FeedRow
 from mailroom_archive.store.session import StoreUnavailable
 from mailroom_archive.store.timeline import IdemRecord, TimelineStore
 
@@ -19,6 +24,7 @@ class FakeStore:
         self.statics: dict[str, dict] = defaultdict(dict)
         self.idem: dict[tuple[str, str], IdemRecord] = {}
         self.feed: list[tuple[int, StoredEvent]] = []
+        self.feed_rows: list[FeedRow] = []
         self.matters: dict[str, list[dict]] = defaultdict(list)
         self._fail: dict[str, int] = {}
         self._exc: dict[str, type[Exception]] = {}
@@ -65,6 +71,7 @@ class FakeStore:
             extracted_data=json.loads(ed) if ed else None,
             overrides=dict(st.get("overrides") or {}),
             audit_entry_hash=st.get("audit_entry_hash"),
+            sim_run_id=st.get("sim_run_id"),
         )
 
     async def write_event(self, ev: StoredEvent, upd: StateUpdate) -> None:
@@ -94,6 +101,23 @@ class FakeStore:
     ) -> None:
         self._maybe_fail("write_feed")
         self.feed.append((shard16, ev))
+        self.feed_rows.append(
+            FeedRow(
+                bucket=self.bucket_of(ev.event_id),
+                shard=shard16,
+                event_id=ev.event_id,
+                doc_id=ev.doc_id,
+                seq=ev.seq,
+                occurred_us=ev.occurred_us,
+                kind=str(ev.kind),
+                channel=channel,
+                doc_type=doc_type,
+                stage=stage,
+                event_hash=ev.event_hash,
+                sim_run_id=sim_run_id,
+                write_us=time.time_ns() // 1000,
+            )
+        )
 
     async def add_to_matter(self, matter_id, created_us, doc_id, doc_type, content_sha256) -> None:
         self._maybe_fail("add_to_matter")
@@ -121,3 +145,57 @@ class FakeBlobs:
 
     def exists(self, sha256: bytes) -> bool:
         return sha256 in self.data
+
+
+class FakeFeed:
+    """events_by_time, seals and cursors over a FakeStore's feed rows.
+
+    `hidden` holds event ids not yet visible (a write in flight); `rows` can be edited to
+    simulate a lost or altered feed row.
+    """
+
+    def __init__(self, store: FakeStore):
+        self.store = store
+        self.hidden: set = set()
+        self.seals: dict[tuple[str, int, int], Seal] = {}
+        self.cursors: dict[str, str] = {}
+        self.dropped: set = set()
+
+    @property
+    def rows(self) -> list[FeedRow]:
+        return [
+            r
+            for r in self.store.feed_rows
+            if r.event_id not in self.hidden and r.event_id not in self.dropped
+        ]
+
+    def tamper(self, event_id, **changes) -> None:
+        self.store.feed_rows = [
+            replace(r, **changes) if r.event_id == event_id else r for r in self.store.feed_rows
+        ]
+
+    async def read_feed(self, bucket, shard, *, from_us=None, to_us=None):
+        lo = from_us if from_us is not None else 0
+        hi = to_us if to_us is not None else 1 << 62
+        out = [
+            r
+            for r in self.rows
+            if r.bucket == bucket and r.shard == shard and lo <= event_id_us(r.event_id) <= hi
+        ]
+        return sorted(out, key=lambda r: (r.event_id.time, r.event_id.bytes))
+
+    async def seals_for_bucket(self, bucket):
+        return [s for (b, _, _), s in sorted(self.seals.items()) if b == bucket]
+
+    async def seals_for_day(self, day):
+        return [s for (b, _, _), s in sorted(self.seals.items()) if int(b[:8]) == day]
+
+    async def write_seal(self, seal, *, head_cursor):
+        self.seals[(seal.bucket, seal.shard, seal.seal_no)] = seal
+        self.cursors[head_cursor] = f"{seal.bucket}:{seal.seal_no}:{seal.seal_hash.hex()}"
+
+    async def get_cursor(self, name):
+        return self.cursors.get(name)
+
+    async def put_cursor(self, name, position):
+        self.cursors[name] = position

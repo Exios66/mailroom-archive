@@ -10,7 +10,7 @@ from uuid import UUID
 from cassandra.cluster import Session
 from cassandra.query import UNSET_VALUE, BatchStatement, BatchType
 
-from ..core.ids import event_id_us
+from ..core.buckets import bucket_of
 from ..core.models import StoredEvent
 from ..core.state import Head, StateUpdate
 from .session import run
@@ -83,7 +83,7 @@ class TimelineStore:
         self._head = p(
             f"SELECT head_seq, head_hash, matter_id, doc_type, doc_subclass, stage, stage_at, "
             f"content_sha256, channel, original_filename, extracted_data, overrides, "
-            f"audit_entry_hash FROM {keyspace}.doc_timeline WHERE doc_id = ? LIMIT 1"
+            f"audit_entry_hash, sim_run_id FROM {keyspace}.doc_timeline WHERE doc_id = ? LIMIT 1"
         )
         self._insert = p(
             f"INSERT INTO {keyspace}.doc_timeline ({', '.join(_EVENT_COLS)}) "
@@ -139,6 +139,7 @@ class TimelineStore:
             extracted_data=json.loads(r["extracted_data"]) if r["extracted_data"] else None,
             overrides=dict(r["overrides"] or {}),
             audit_entry_hash=r["audit_entry_hash"],
+            sim_run_id=r["sim_run_id"],
         )
 
     # Q8: history row + current state in one single-partition batch (atomic and isolated)
@@ -191,7 +192,7 @@ class TimelineStore:
 
     @staticmethod
     def bucket_of(event_id: UUID) -> str:
-        return _dt(event_id_us(event_id)).strftime("%Y%m%d%H")
+        return bucket_of(event_id)
 
     async def write_feed(
         self,

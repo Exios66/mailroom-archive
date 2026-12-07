@@ -1,0 +1,133 @@
+"""The DuckDB analysis model and the analyze, verify and export command lines."""
+
+import json
+
+import pytest
+from analysis_data import now_us, write_docs
+from fakes import FakeBlobs, FakeFeed, FakeStore
+from typer.testing import CliRunner
+
+from mailroom_archive.analyze.views import QUERIES, connect, views_sql, write_views
+from mailroom_archive.cli import app
+from mailroom_archive.core.buckets import HOUR_US, bucket_end_us, bucket_of_us
+from mailroom_archive.export.exporter import Exporter
+from mailroom_archive.export.sinks import make_sinks
+from mailroom_archive.seal.sealer import Sealer
+
+runner = CliRunner()
+
+
+@pytest.fixture
+async def root(tmp_path):
+    store, blobs = FakeStore(), FakeBlobs()
+    await write_docs(store, 6, blobs=blobs, sim_run_id="run-1")
+    feed = FakeFeed(store)
+    t = now_us()
+    at = bucket_end_us(bucket_of_us(t)) + HOUR_US
+    await Sealer(feed, clock=lambda: at).run_pass(since_us=t)
+    await Exporter(feed, store, make_sinks(tmp_path, "both"), blobs=blobs, clock=lambda: at).run_pass(
+        since_us=t - HOUR_US
+    )
+    return tmp_path
+
+
+@pytest.fixture(params=["parquet", "iceberg"])
+def source(request):
+    return request.param
+
+
+def q(con, sql):
+    return con.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize("name", sorted(QUERIES))
+def test_every_standard_query_runs(root, source, name):
+    con = connect(root, source)
+    con.execute(QUERIES[name][1]).fetchall()
+
+
+def test_views_have_their_documented_grain(root, source):
+    con = connect(root, source)
+    assert q(con, "SELECT count(*), count(DISTINCT (doc_id, seq)) FROM events") == [(36, 36)]
+    assert q(con, "SELECT count(*), count(DISTINCT doc_id) FROM documents") == [(6, 6)]
+    assert q(con, "SELECT count(*), count(DISTINCT (bucket, shard, seal_no)) FROM seals") == [(16, 16)]
+    assert q(con, "SELECT count(*) FROM stage_changes") == [(18,)]
+    assert q(con, "SELECT DISTINCT typeof(date), typeof(hour) FROM events") == [("DATE", "INTEGER")]
+
+
+def test_typed_views_and_dimension_values(root, source):
+    con = connect(root, source)
+    assert q(con, "SELECT DISTINCT node, model, latency_ms, cost_usd FROM node_visits") == [
+        ("classify", "m-small", 120.5, 0.0021)
+    ]
+    assert q(con, "SELECT DISTINCT field_path, origin, release FROM corrections") == [
+        ("doc_type", "archive", False)
+    ]
+    assert q(con, "SELECT stage, head_seq, sim_run_id FROM documents WHERE doc_id = 'doc-0'") == [
+        ("archived", 6, "run-1")
+    ]
+
+
+def test_answers_match_the_traffic(root, source):
+    con = connect(root, source)
+    # A4: three distinct contents over six arrivals, each seen twice
+    assert sorted(r[1] for r in con.execute(QUERIES["A4"][1]).fetchall()) == [2, 2, 2]
+    assert con.execute(QUERIES["A7"][1]).fetchall() == []  # no broken links
+    assert [r[:3] for r in con.execute(QUERIES["A8"][1]).fetchall()] == [("run-1", 6, 36)]
+    assert q(con, "SELECT bool_and(matches), sum(sealed_events) FROM seal_coverage") == [(True, 36)]
+
+
+def test_seal_coverage_shows_a_missing_event(root, source):
+    con = connect(root, source)
+    con.execute("CREATE TABLE kept AS SELECT * FROM events WHERE NOT (doc_id = 'doc-1' AND seq = 2)")
+    con.execute("CREATE OR REPLACE VIEW events AS SELECT * FROM kept")
+    con.execute(views_sql(root, source).split("-- check:")[1].split("\n", 1)[1])  # rebuild coverage on top
+    assert q(con, "SELECT count(*) FROM seal_coverage WHERE NOT matches") == [(1,)]
+
+
+def test_views_only_name_datasets_that_exist(tmp_path):
+    assert "CREATE OR REPLACE VIEW" not in views_sql(tmp_path)
+    path = write_views(tmp_path)
+    assert path.read_text().startswith("-- mailroom-archive analysis views")
+
+
+def test_views_survive_an_awkward_root(tmp_path, root):
+    assert "''" in views_sql(tmp_path / "it's here")  # quotes in a path are escaped
+
+
+# ---- command line --------------------------------------------------------------------------
+
+
+def test_cli_list_and_json_query(root):
+    out = runner.invoke(app, ["analyze", "--list"])
+    assert out.exit_code == 0 and "A8" in out.stdout
+    out = runner.invoke(app, ["analyze", "--root", str(root), "-q", "a6", "--format", "json"])
+    assert out.exit_code == 0, out.stdout
+    assert json.loads(out.stdout)[0]["field_path"] == "doc_type"
+    assert (root / "views-iceberg.sql").exists()  # the default source with both outputs on
+    out = runner.invoke(
+        app, ["analyze", "--root", str(root), "--source", "parquet", "-q", "A6", "--format", "json"]
+    )
+    assert out.exit_code == 0 and (root / "views.sql").exists()
+
+
+def test_cli_sql_csv(root):
+    out = runner.invoke(
+        app, ["analyze", "--root", str(root), "--sql", "SELECT count(*) AS n FROM events", "--format", "csv"]
+    )
+    assert out.exit_code == 0 and out.stdout.splitlines() == ["n", "36"]
+
+
+def test_cli_refuses_bad_input(tmp_path, root):
+    assert runner.invoke(app, ["analyze", "--root", str(tmp_path / "none"), "-q", "A1"]).exit_code == 1
+    assert runner.invoke(app, ["analyze", "--root", str(root), "-q", "A9"]).exit_code == 2
+    assert runner.invoke(app, ["verify", "seal", "2026133099"]).exit_code == 2
+
+
+def test_cli_verify_warehouse_exit_codes(root):
+    out = runner.invoke(app, ["verify", "warehouse", "--root", str(root), "--json"])
+    assert out.exit_code == 0 and json.loads(out.stdout)["ok"]
+    victim = next((root / "events").rglob("*.parquet"))
+    victim.write_bytes(victim.read_bytes()[:-10] + b"0123456789")
+    out = runner.invoke(app, ["verify", "warehouse", "--root", str(root)])
+    assert out.exit_code == 1 and "files_unaltered" in out.stdout
