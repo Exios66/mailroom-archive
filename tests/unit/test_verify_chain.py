@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 import pytest
 from factories import stored
 
@@ -35,6 +38,7 @@ def test_clean_chain_passes():
         "payload_hash",
         "event_hash",
         "payload_available",
+        "upstream_hash",
     }
     assert all(c.ok for c in rep.checks)
 
@@ -78,3 +82,81 @@ def test_spilled_payload_checked_against_blob(tmp_path):
 
 def test_report_is_json_serializable():
     assert '"ok":true' in verify_events("d", chain(2), None).model_dump_json()
+
+
+UPSTREAM_FIELDS = (
+    "hash_version",
+    "prev_hash",
+    "doc_id",
+    "entry_id",
+    "matter_id",
+    "actor",
+    "timestamp",
+    "event",
+    "detail",
+)
+
+
+def upstream_row(entry_id, prev, detail, event="classified"):
+    row = {
+        "entry_id": entry_id,
+        "doc_id": "d",
+        "matter_id": "m-1",
+        "event": event,
+        "actor": "sorter",
+        "timestamp": "2026-11-20T12:00:00.000001+00:00",
+        "detail": detail,
+        "seq": 1,
+        "prev_hash": prev,
+    }
+    # The pipeline's hash version 2, written out with the standard library alone so the
+    # test does not share code with the archive: SHA-256 over json.dumps(sort_keys=True).
+    signed = {k: row.get(k, 2) for k in UPSTREAM_FIELDS}
+    row["entry_hash"] = hashlib.sha256(json.dumps(signed, sort_keys=True).encode()).hexdigest()
+    return row
+
+
+def audit_chain(rows):
+    evs, prev = [], b""
+    for seq, row in enumerate(rows, 1):
+        e = stored(doc_id="d", seq=seq, kind="audit_row", payload=row, prev_hash=prev)
+        evs.append(e)
+        prev = e.event_hash
+    return evs
+
+
+def two_upstream_rows():
+    first = upstream_row("e-1", "", {"doc_type": "contract", "confidence": 0.97})
+    return [first, upstream_row("e-2", first["entry_hash"], {"fields": ["party", None], "n": 2})]
+
+
+def test_upstream_rows_with_matching_entry_hash_pass():
+    rep = verify_events("d", audit_chain(two_upstream_rows()), None)
+    assert rep.ok and any(c.name == "upstream_hash" and c.ok for c in rep.checks)
+
+
+def test_upstream_row_whose_content_no_longer_matches_its_entry_hash_fails():
+    # Regression: an upstream row changed after the pipeline hashed it was archived and
+    # verified ok, because only the archive's own chain was checked.
+    rows = two_upstream_rows()
+    rows[1]["detail"]["n"] = 3
+    bad = [c for c in verify_events("d", audit_chain(rows), None).checks if not c.ok]
+    assert [(c.name, c.seq) for c in bad] == [("upstream_hash", 2)]
+
+
+def test_rows_the_pipeline_did_not_hash_with_version_2_are_not_checked():
+    legacy = {**two_upstream_rows()[0], "legacy": True, "entry_hash": "00" * 32}
+    other_version = {**two_upstream_rows()[0], "hash_version": 1, "entry_hash": "00" * 32}
+    no_hash = {k: v for k, v in two_upstream_rows()[0].items() if k != "entry_hash"}
+    assert verify_events("d", audit_chain([legacy, other_version, no_hash]), None).ok
+
+
+def test_audit_row_whose_payload_is_not_json_fails_without_raising():
+    # Review finding: a stored audit_row payload that is not JSON (its digest still
+    # matching) made verify raise instead of reporting the row.
+    evs = audit_chain(two_upstream_rows())
+    evs[1] = stored(doc_id="d", seq=2, kind="audit_row", payload=None, prev_hash=evs[0].event_hash)
+    body = b'{"entry_hash": "ab'
+    evs[1] = evs[1].model_copy(update={"payload": body, "payload_sha256": hashlib.sha256(body).digest()})
+    bad = [c for c in verify_events("d", evs, None).checks if not c.ok]
+    assert ("upstream_hash", 2) in [(c.name, c.seq) for c in bad]

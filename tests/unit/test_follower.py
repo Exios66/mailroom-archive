@@ -8,6 +8,7 @@ import pytest
 from fakes import FakeBlobs, FakeStore
 
 from mailroom_archive.api.app import Deps, create_app
+from mailroom_archive.core.hashing import upstream_entry_hash
 from mailroom_archive.core.kinds import Kind
 from mailroom_archive.follower.events import timestamp_us
 from mailroom_archive.follower.runner import ArchiveClient, Follower
@@ -68,10 +69,20 @@ def unified(path):
 
 
 def parent(path, identity="entry-1", doc="d", detail=None, seq=1):
+    row = {
+        "entry_id": identity,
+        "doc_id": doc,
+        "matter_id": "m",
+        "event": "archived",
+        "actor": "pipeline",
+        "timestamp": STAMP,
+        "detail": detail or {},
+        "prev_hash": "",
+    }
     with sqlite3.connect(path) as db:
         db.execute(
             "INSERT INTO audit_log VALUES (?, ?, 'm', 'archived', 'pipeline', ?, ?, ?, ?, '')",
-            (identity, doc, STAMP, json.dumps(detail or {}), seq, "11" * 32),
+            (identity, doc, STAMP, json.dumps(detail or {}), seq, upstream_entry_hash(row)),
         )
 
 
